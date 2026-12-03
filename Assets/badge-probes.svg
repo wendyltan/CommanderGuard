@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="168" height="22" role="img" aria-label="Active Probes: Default OFF">
+  <title>Active Probes: Default OFF</title>
+  <clipPath id="r"><rect width="168" height="22" rx="4" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="90" height="22" fill="#1E293B"/>
+    <rect x="90" width="78" height="22" fill="#15803D"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="600">
+    <text x="45" y="15">Active Probes</text>
+    <text x="129" y="15">Default OFF</text>
+  </g>
+</svg>

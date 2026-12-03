@@ -1,14 +1,22 @@
-<p align="center">
-  <img src="Assets/AppIcon.png" width="112" alt="CommanderGuard icon">
+<div align="center">
+
+<img src="Assets/AppIcon.png" width="112" alt="CommanderGuard icon" />
+
+# CommanderGuard
+
+**A macOS menu bar app that observes Desktop Commander message channels, local tool execution, and ChatGPT connection events per layer, and attempts cautious recovery when safety checks permit.**
+
+<p>
+  <img src="Assets/badge-macos.svg" alt="macOS: Native AppKit" height="22" />
+  <img src="Assets/badge-swift.svg" alt="Swift: Zero External Deps" height="22" />
+  <img src="Assets/badge-probes.svg" alt="Active Probes: Default OFF" height="22" />
+  <img src="Assets/badge-privacy.svg" alt="Privacy: Local-first & Redacted" height="22" />
 </p>
 
-<h1 align="center">CommanderGuard</h1>
+<p><a href="README.md">中文</a> · <strong>English</strong></p>
 
-<p align="center">A macOS menu bar app for checking Desktop Commander connections, viewing local tool activity, and attempting recovery when safety checks permit.</p>
-
-<p align="center"><a href="README.md">中文</a> · English</p>
-
-<p align="center">
+<p>
+  <a href="#interface-preview">Preview</a> ·
   <a href="#what-it-does">What it does</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#everyday-use">Everyday use</a> ·
@@ -17,14 +25,35 @@
   <a href="#data-and-privacy">Data and privacy</a>
 </p>
 
+</div>
+
 ---
 
-Your device shows as online, but remote tools fail to run. CommanderGuard observes the **message channel**, **local tool execution**, and **ChatGPT connection events** separately, presenting evidence per layer. It can also display your Desktop Commander cloud tool calls usage in the overview.
+Your device shows as online, but remote tools fail to run. CommanderGuard observes the **message channel**, **local tool execution**, and **ChatGPT connection events** separately, presenting evidence per layer, and optionally displays your Desktop Commander cloud tool calls usage in the overview.
 
 This project is for macOS users who already use [Remote Desktop Commander](https://github.com/desktop-commander/remote-desktop-commander). The app UI is currently in Chinese. Automatic recovery depends on a specific local service and log layout; check the compatibility requirements below before installing.
 
 > [!IMPORTANT]
 > Active cloud probes are OFF by default to avoid continuously sending potentially metered tool requests while idle. **A successful check establishes the state of that layer only**: device registration, a successful `ping`, a returned local tool call, and a complete ChatGPT answer each need their own evidence. Guard does not resend chat messages or retry business tasks.
+
+## Interface preview
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="Assets/preview-overview-light.png" alt="CommanderGuard light appearance overview panel using fixed redacted sample data" />
+    </td>
+    <td width="50%" valign="top">
+      <img src="Assets/preview-overview-dark.png" alt="CommanderGuard dark appearance overview panel using fixed redacted sample data" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Light appearance · Overview</sub></td>
+    <td align="center"><sub>Dark appearance · Overview</sub></td>
+  </tr>
+</table>
+
+<sub>Captured via <code>--preview-ui</code> / <code>--preview-dark</code> with fixed redacted sample data. No real device, account, or usage data is included, and monitoring/recovery is not started.</sub>
 
 ## What it does
 
@@ -51,7 +80,7 @@ flowchart LR
 
 ### 1. Check the requirements
 
-You need macOS, a working Swift compiler, and an installed, signed-in, paired Remote Desktop Commander. The build uses the system AppKit and IOKit frameworks without additional Swift package dependencies. Install Xcode Command Line Tools if you do not have the compiler.
+You need macOS, a working Swift compiler (such as Xcode Command Line Tools), and an installed, signed-in, paired Remote Desktop Commander. The build uses only system AppKit and IOKit frameworks without external Swift package dependencies.
 
 The current version expects the following layout (there are no settings for custom paths or service labels yet):
 
@@ -76,17 +105,25 @@ Download or clone this repository, then run these commands in the project direct
 
 Open `build/CommanderGuard.app` in Finder after the build completes. Click its menu bar icon for the compact overview, then open the full panel; right-click the icon for the utility menu. The source build is ad hoc signed locally; Developer ID notarization is not configured.
 
-“云端主动探测（可能消耗额度）” (active cloud probes, may use quota) defaults to OFF, including upgrades. The automatic-recovery permission defaults to ON for a new configuration, but recovery is paused while active probes are OFF. The panel shows the reason. Preventing idle sleep is independent and does not require probes.
+- **“云端主动探测（可能消耗额度）” (active cloud probes, may use quota)**: defaults to OFF, including upgrades.
+- **“自动恢复本机 Commander” (automatic recovery)**: permission defaults to ON for a new configuration, but recovery is paused while active probes are OFF; the panel explains why.
+- **“防止闲置睡眠（Guard）” (prevent idle sleep)**: independent toggle that does not require probes.
 
 ### 3. Decide whether to enable active probes
 
-By default, Guard observes local logs, real calls and device registration without sending MCP tool probes. To test device responsiveness, open Settings, enable active probes and click “手动 ping（1次）” (one manual ping). The button sends one request. A device ping does not prove local tool execution works.
+By default, Guard observes local logs, real calls, and device registration without sending MCP tool probes. To test device responsiveness, open Settings, enable active probes, and click “手动 ping（1次）” (one manual ping). A device ping does not prove local tool execution works.
 
-Choose **5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours** under “探测频率” (probe interval). The default is 1 hour. Use 15 minutes for regular active checks, 1 hour for light ongoing observation, and 5 minutes for temporary diagnosis. Automatic, manual, command-line and post-recovery probes all wait the selected interval since the last submitted request. Failed and timed-out requests also start that wait; they do not trigger rapid retries. Relaunches, toggles and interval changes retain the last request time. Changing the interval does not itself submit a request.
+Choose **5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours** under “探测频率” (probe interval; default is 1 hour — use 15 minutes for regular active checks, 1 hour for light ongoing observation, and 5 minutes for temporary diagnosis). Automatic, manual, command-line, and post-recovery probes all share the selected minimum interval since the last submitted request.
 
-This replaces the fixed six-attempt daily cap. Continuous probing at one fixed interval permits about 288, 144, 96, 48, 24, 12, 8, or 4 requests per day; the panel shows this estimate and the next allowed time. The estimate is not a count of actual calls in the previous 24 hours. Desktop Commander has not published a device-ping billing exemption. Earlier comparisons observed no usage increase during those specific windows. Usage-account reads are separate from MCP tool probes and do not consume this interval.
+<details>
+<summary>Estimated probe cadence, shared interval, and pause boundaries</summary>
 
-OFF blocks new `tools/call` requests and pauses automatic recovery. Submitted requests cannot be recalled. A corrupt ledger, backwards clock or failed safe write also blocks probes. Logs, device-registration reads, ChatGPT observation, usage sync and idle-sleep prevention continue. An unconfirmed state is not evidence of health or idleness.
+- Failed and timed-out requests also start that wait and do not trigger rapid retries. Relaunches, toggles, and interval changes retain the last request time; changing the interval does not itself submit a request.
+- This replaces the fixed six-attempt daily cap. Continuous probing at one fixed interval permits about 288, 144, 96, 48, 24, 12, 8, or 4 requests per day; the panel shows this estimate and the next allowed time (not a count of actual calls in the previous 24 hours).
+- Desktop Commander has not published a device-ping billing exemption; earlier comparisons observed no usage increase during those specific windows. Usage-account reads are separate from MCP tool probes and do not consume this interval.
+- OFF blocks new `tools/call` requests and pauses automatic recovery; submitted requests cannot be recalled. A corrupt ledger, backwards clock, or failed safe write also blocks probes. Logs, device-registration reads, ChatGPT observation, usage sync, and idle-sleep prevention continue. An unconfirmed state is not evidence of health or idleness.
+
+</details>
 
 ### Optional: use the existing installer
 
@@ -108,107 +145,102 @@ The script builds the app, installs it to `~/Applications/CommanderGuard.app`, c
 
 ## Everyday use
 
-The compact menu bar overview shows the three status layers, local activity and account summary, with entries for the full panel and “恢复与重启…” (Recovery and restart). The resizable full panel uses sidebar navigation for Overview, Activity records, Incidents and recovery, and Settings, supporting system light and dark appearance. Overview uses a concise summary and three verification rows, with results and check times stacked on the right. Local activity and usage stay compact. Expand “查看证据与限制” (Evidence and limits) for the full diagnosis and evidence; other pages show relevant content only. Persistent controls and account management live in Settings. Important times include both the clock time and the age of the evidence.
+The compact menu bar overview shows the three status layers, local activity, and account summary, with entries for the full panel and “恢复与重启…” (Recovery and restart). The resizable full panel uses sidebar navigation supporting system light and dark appearance; important times include both the clock time and the age of the evidence.
 
 | Page | What to look for |
 |---|---|
-| **概览 (Overview)** | The conclusion and next step; separate channel, tool and ChatGPT evidence with times; local activity, recovery deferral reason and a usage summary |
-| **操作记录 (Activity)** | The table shows time, action and result; duration and anonymous session attribution appear in the selected detail, retaining stable session colors. `ping` is hidden by default; older records with unknown times can be expanded separately. Search, filters and the independently scrollable, adjustable detail region remain available |
+| **概览 (Overview)** | The conclusion and next step; separate channel, tool, and ChatGPT evidence with times; local activity, recovery deferral reason, and a usage summary (expand “查看证据与限制” for full diagnosis) |
+| **操作记录 (Activity)** | Time, action, and result; duration and anonymous session attribution appear in the selected detail, retaining stable session colors. `ping` is hidden by default; older records with unknown times expand separately; includes search, filters, and independent detail scrolling |
 | **故障与恢复 (Incidents and recovery)** | Diagnosis and guidance first, then incident and recovery evidence; local recovery follows the explanation and retains impact checks and per-attempt confirmation |
-| **设置 (Settings)** | Grouped switches show probe permission, automatic recovery permission and effective state, and keep-awake status. “更多选项” (More options) provides interval, manual ping and account sign-in/refresh/pause controls; account and sync status form their own group |
+| **设置 (Settings)** | Grouped switches show probe permission, automatic recovery permission and effective state, and keep-awake status. “更多选项” (More options) provides interval, manual ping, and account sign-in/refresh/pause controls; account and sync status form their own group |
 
-The menu bar keeps updating a short status. Guard now observes both explicit execution successes from the legacy local activity log and recent remote-tool receipts in Desktop Commander's structured history. A verified receipt within 120 seconds can show “通道正常” (channel normal), with its source and time. A tool receipt does not establish that a background process or the original ChatGPT task completed. An inconclusive connection check does not override that recent success, but a newer explicit disconnect, a stopped service, and active incidents still take precedence. Without valid success evidence, “通道待确认” (channel awaiting confirmation) does not mean the device is disconnected. Successful `ping` checks retain their own short validity window; stale checks remain historical evidence only. Waiting for the next check is not a new failure.
+<details>
+<summary>Channel evidence rules, unsupported-ping fallback, and toggle semantics</summary>
 
-If the service explicitly rejects `ping` as unsupported, Guard stops repeating that check for the current run and shows “自动连接检查暂不可用” (automatic connection checking temporarily unavailable) in the details while continuing to observe real calls. Relaunching Guard allows support to be checked again. Saved active-probe permission and interval remain unchanged; Guard does not automatically substitute another potentially metered tool. Channel evidence does not replace idle checks, confirm a service restart, or establish that the original answer fully recovered.
+- **Recent tool receipts**: Guard observes both explicit execution successes from the legacy local activity log and recent remote-tool receipts in Desktop Commander's structured history. A verified receipt within 120 seconds can show “通道正常” (channel normal), with its source and time. A tool receipt does not establish that a background process or the original ChatGPT task completed.
+- **Precedence and unconfirmed state**: An inconclusive connection check does not override that recent success, but a newer explicit disconnect, a stopped service, and active incidents still take precedence. Without valid success evidence, “通道待确认” (channel awaiting confirmation) does not mean the device is disconnected. Successful `ping` checks retain their own short validity window; stale checks remain historical evidence only. Waiting for the next check is not a new failure.
+- **Unsupported `ping` fallback**: If the service explicitly rejects `ping` as unsupported, Guard stops repeating that check for the current run and shows “自动连接检查暂不可用” (automatic connection checking temporarily unavailable) in the details while continuing to observe real calls. Relaunching Guard allows support to be checked again. Saved active-probe permission and interval remain unchanged; Guard does not automatically substitute another potentially metered tool. Channel evidence does not replace idle checks, confirm a service restart, or establish that the original answer fully recovered.
+- **Permission vs. effective state**: A toggle records your permission; its adjacent status explains whether Guard can act now. Automatic recovery can be enabled yet paused because incomplete logs prevent Guard from proving the host is idle. No observed operation is different from confirmed idle. ChatGPT connection recovery is shown separately from the completeness of the original answer.
 
-A toggle records your permission; its adjacent status explains whether Guard can act now. Automatic recovery can be enabled yet paused because incomplete logs prevent Guard from proving the host is idle. No observed operation is different from confirmed idle. ChatGPT connection recovery is also shown separately from the completeness of the original answer.
+</details>
 
 ### Connect cloud usage
 
-This shows Desktop Commander cloud tool calls usage, separate from your ChatGPT subscription limits. It is optional and requires Google Chrome to be installed. Used and included totals come from the official account response. The progress bar shows the used share of the included total, so 100% means the period's included calls are used, not a fixed count of 100. UI previews use sample data.
+This shows Desktop Commander cloud tool calls usage, separate from your ChatGPT subscription limits. It is optional and requires Google Chrome. The progress bar shows the used share of the included total (100% means the period's included calls are used, not a fixed count of 100); UI previews use sample data.
 
-1. Click “连接” (connect) in the Settings account usage section. If the account is already connected but needs sign-in, the button says “登录” (sign in). Sign in on the official site in Guard's dedicated browser window; Google sign-in is supported.
-2. While Guard's login window is open, the card button says “完成登录” (finish sign-in). Click it after signing in; Guard closes the login process it started and reads usage. You may also close the dedicated window and click “刷新” (refresh). At other times, this button reads usage. Guard does not edit everyday Chrome tabs or terminate its process. Guard will not force-close an unowned browser holding the dedicated profile.
-3. Under “自动同步” (automatic sync), choose “手动” (manual) or 1, 2, 5, 10, 30, or 60 minutes. The default is five minutes. The choice survives Guard relaunches; changing it does not immediately send a request. Click “暂停” (pause) to stop future syncs and cancel an active usage read.
+1. Click **“连接”** (connect) in the Settings account usage section (or **“登录”** when re-sign-in is required), and sign in on the official site in Guard's dedicated browser window (Google sign-in is supported).
+2. While Guard's login window is open, the button says **“完成登录”** (finish sign-in); click it after signing in so Guard closes the login process it started and reads usage (or close the dedicated window and click **“刷新”**). Everyday Chrome is unaffected, and Guard will not force-close an unowned browser holding the dedicated profile.
+3. Under **“自动同步”** (automatic sync), choose “手动” (manual) or 1, 2, 5, 10, 30, or 60 minutes (default 5 minutes; survives relaunches; changing it does not immediately send a request). Click **“暂停”** (pause) to stop future syncs and cancel an active read without signing out.
 
-Automatic syncing reuses one Guard-owned headless Chrome session and parks it on about:blank between reads. The process stays running and uses some memory. Switching to manual mode closes an idle session; an active read finishes before the session closes. In manual mode, each refresh also closes Chrome after the read. Pausing, signing in, quitting Guard, or a failed read releases the session. macOS may add a Chrome recent-app entry on first launch; Guard does not clear existing entries or change global Dock settings. Only clicking Sign in opens the dedicated login window; automatic sync failures do not open one.
+<details>
+<summary>Headless Chrome lifecycle, orphan lock cleanup, and data boundaries</summary>
 
-For the dedicated Chrome profile, Guard may reclaim a demonstrably orphaned local SingletonLock only after two minutes, when its recorded PID no longer exists and Guard holds its own profile mutex, with repeated file identity checks. Live, recent, foreign-host, malformed, or unverified locks are retained and reported; other Chrome instances and login data are never removed.
-
-The dedicated browser has its own sign-in profile. It cannot reuse your everyday Chrome Google session, so the first connection needs a separate sign-in; subsequent upgrades retain that profile. Guard does not copy cookies or account data from your everyday browser. Chrome retains authentication in its dedicated profile; Guard receives only validated usage numbers, plan, and month.
-
-“暂停” (pause) stops future requests and cancels an active usage read without signing out. Unlimited Pro plans have no finite progress bar. Temporary failures retain the last successful values and actual sync time. The stale threshold follows the selected interval, with a minimum of fifteen minutes. Expired authentication requires signing in again.
+- **Session reuse and release**: Automatic syncing reuses one Guard-owned headless Chrome session and parks it on `about:blank` between reads (the process stays running and uses some memory). Switching to manual mode closes an idle session (or waits for an active read to finish); in manual mode, each refresh closes Chrome after the read. Pausing, signing in, quitting Guard, or a failed read also releases the session. macOS may add a Chrome recent-app entry on first launch; Guard does not clear existing entries or change global Dock settings. Only clicking Sign in opens the dedicated login window; automatic sync failures do not open one.
+- **Orphan lock cleanup**: For the dedicated Chrome profile, Guard may reclaim a demonstrably orphaned local `SingletonLock` only after two minutes, when its recorded PID no longer exists and Guard holds its own profile mutex, with repeated file identity checks. Live, recent, foreign-host, malformed, or unverified locks are retained and reported; other Chrome instances and login data are never removed.
+- **Profile isolation and staleness**: The dedicated browser has its own sign-in profile and does not copy cookies or account data from everyday Chrome; the first connection needs a separate sign-in, and subsequent upgrades retain that profile. Guard receives only validated usage numbers, plan, and month. Unlimited Pro plans have no finite progress bar; temporary failures retain the last successful values and actual sync time; the stale threshold follows the selected interval with a minimum of 15 minutes; expired authentication prompts to sign in again.
 
 > [!NOTE]
 > The usage endpoint is the read-only interface currently used by the official website, rather than a guaranteed public API. Website changes may break syncing. See the [official Chrome Headless guide](https://developer.chrome.com/docs/automation-and-testing/headless) for its window-free mode.
+
+</details>
 
 ## Troubleshooting
 
 ### The console says online, but tools fail
 
-An online console entry generally reflects registration or a heartbeat. Inspect local errors and recent real calls first. If needed, enable active probes and send one manual ping within the selected interval. The device answers `ping` directly, without running a local tool.
-
-Tool execution uses either explicit local execution successes or verified remote-tool receipts from structured history. Evidence older than 120 seconds is marked stale. Guard no longer sends automatic `list_sessions` calls to refresh that evidence. For a deliberate tool-execution check, use the `--probe-tool` diagnostic below. It obeys the same switch and interval, may consume quota, and discards the response body. A failed tool probe does not itself trigger a restart.
+- An online console entry generally reflects registration or a heartbeat; inspect local errors and recent real calls first. If needed, enable active probes and send one manual ping within the selected interval (the device answers `ping` directly without running a local tool).
+- Tool execution uses either explicit local execution successes or verified remote-tool receipts from structured history; evidence older than 120 seconds is marked stale, and Guard no longer sends automatic `list_sessions` calls. For a deliberate tool-execution check, use `--probe-tool` below (obeys the same switch and interval, may consume quota, discards the response body, and does not itself trigger a restart).
 
 ### Guard cannot safely confirm that the device is idle
 
-The message “本机日志覆盖有缺口，无法安全确认空闲” means Guard cannot see the complete call history. Logs may have rotated, been truncated or lost, failed to read, or not yet been fully read. Recovery is deferred because a task may still be running. After it verifies that the managed service PID changed and the old process exited, Guard rebuilds the call timeline from the new service's startup record; it checks idleness only after reading the new service's call records. The warning alone establishes neither a disconnect nor task completion.
+- “本机日志覆盖有缺口，无法安全确认空闲” means Guard cannot see the complete call history (logs rotated, truncated, lost, failed to read, or not yet fully read), so recovery is deferred because a task may still be running.
+- After verifying that the managed service PID changed and the old process exited, Guard rebuilds the call timeline from the new service's startup record and checks idleness only after reading the new service's call records. The warning alone establishes neither a disconnect nor task completion.
 
 ### Cloud Realtime connection pool error
 
-“云端实时服务连接池异常” means Guard observed `IncreaseConnectionPool` in the logs. This category suppresses local automatic restarts for five minutes after the latest capacity event. A new capacity event renews that window; ordinary disconnect checks do not. After five quiet minutes, history remains visible and recovery treats later failures as channel disruptions. Rechecks obey the selected probe interval; incident backoff cannot bypass it. Turning active probes OFF pauses rechecks.
-
-Use the latest check result and timestamp to assess the current state. An old capacity warning or an online console entry cannot establish whether the command channel has recovered. Guard records the incident and rechecks, but cannot expand or repair the cloud connection pool. See [Realtime Error Codes](https://supabase.com/docs/guides/realtime/error_codes) and [Realtime Settings](https://supabase.com/docs/guides/realtime/settings).
+- “云端实时服务连接池异常” means Guard observed `IncreaseConnectionPool` in the logs. This suppresses local automatic restarts for five minutes after the latest capacity event (new capacity events renew the window; ordinary disconnect checks do not). After five quiet minutes, history remains visible and later failures are treated as channel disruptions. Rechecks obey the selected probe interval; incident backoff cannot bypass it, and turning active probes OFF pauses rechecks.
+- Assess current state using the latest check result and timestamp. Guard records the incident and rechecks, but cannot expand or repair the cloud connection pool. See [Realtime Error Codes](https://supabase.com/docs/guides/realtime/error_codes) and [Realtime Settings](https://supabase.com/docs/guides/realtime/settings).
 
 ### ChatGPT shows “Connection interrupted” or “Message delivery timed out”
 
-Guard can observe some answer-resume, refresh-failure, and update-connection events in local logs. Those logs do not provide a dedicated final event for every timeout shown on screen. Guard may miss the warning you saw and cannot reliably establish that the original answer fully recovered.
-
-An update connection reopening establishes only that connection's recovery; a resume-completed event applies to its corresponding recovery path. Guard cannot control or resume the original ChatGPT answer stream, resend messages, restart ChatGPT, or switch networks. See [CHAT-LIVENESS-REVIEW.md](CHAT-LIVENESS-REVIEW.md) for the technical review in Chinese.
+- Guard can observe some answer-resume, refresh-failure, and update-connection events in local logs, but those logs do not provide a dedicated final event for every timeout shown on screen. Guard may miss the warning you saw and cannot reliably establish that the original answer fully recovered.
+- An update connection reopening establishes only that connection's recovery; a resume-completed event applies to its corresponding recovery path. Guard cannot control or resume the original ChatGPT answer stream, resend messages, restart ChatGPT, or switch networks. See [CHAT-LIVENESS-REVIEW.md](CHAT-LIVENESS-REVIEW.md) (in Chinese).
 
 ## Authorize one restart
 
-Choose “恢复与重启…” (Recovery and restart) in the compact overview, or “故障与恢复” (Incidents and recovery) in the full panel sidebar, then click “人工授权重启本机服务…” (Authorize one local-service restart). Guard checks the managed service instance, presents affected background processes, local calls and cloud-check results, then asks for this restart only. A completed tool call does not establish that the background service it launched has stopped.
+Choose **“恢复与重启…”** (Recovery and restart) in the compact overview, or **“故障与恢复”** (Incidents and recovery) → **“人工授权重启本机服务…”** (Authorize one local-service restart). Guard inspects the managed service instance, presents affected background processes, local calls, and cloud-check results, then asks for this restart only (a completed tool call does not establish that the background service it launched has stopped).
 
-- Canceling does not restart anything or change preferences. Consent expires after 60 seconds and applies only to the displayed service instance and impact. Guard rechecks before execution; a changed scope requires new consent.
-- This local action does not require automatic recovery or recurring active probes, and does not enable either preference. Failed identity or impact checks, concurrent execution and failed evidence storage cannot be overridden.
-- Cloud verification is a separate choice and may consume tool quota. It respects the shared probe interval; waiting is shown as unverified rather than causing back-to-back calls.
-- Results distinguish service restart, channel responsiveness, real tool execution and business state. Background services may stop; Guard does not relaunch them or replay business calls.
-- Evidence distinguishes automatic, one-time manual and external restarts. Saved evidence never authorizes another restart. Optional verification remains bound to the new service instance across Guard relaunches; a submitted check with an unknown result is never resubmitted.
+- **One-time & expiring consent**: Canceling changes nothing; consent expires after 60 seconds and applies only to the displayed service instance and impact. Guard rechecks before execution; a changed scope requires new consent.
+- **No recurring setting changes**: Does not require or enable automatic recovery or recurring active probes. Failed identity/impact checks, concurrent execution, and failed evidence storage cannot be overridden.
+- **Optional cloud verification**: Chosen separately, may consume tool quota, and respects the shared probe interval; waiting is shown as unverified rather than sending back-to-back calls.
+- **Per-layer results**: Distinguishes service restart, channel responsiveness, real tool execution, and business state. Background services may stop; Guard does not relaunch them or replay business calls.
+- **Non-replayable evidence**: Distinguishes automatic, one-time manual, and external restarts; saved evidence never authorizes another restart. A submitted check with an unknown result is never resubmitted; optional verification remains bound to the new service instance across Guard relaunches.
 
 ## When automatic recovery runs
 
-Both active probes and automatic recovery must be enabled, and the probe ledger must be readable and safely writable. Turning probes OFF preserves the saved recovery permission but pauses new recovery attempts; the panel explains why.
+Both **active probes** and **automatic recovery** must be enabled, and the probe ledger must be readable and safely writable. Turning probes OFF preserves the saved recovery permission but pauses new recovery attempts; the panel explains why.
 
-Guard starts evaluating recovery after automatic probes accumulate three explicit “device has no live connection” results. Longer intervals delay this decision: three confirmations at a three-hour interval span several hours. Probes check the channel at that moment; Commander still handles its own heartbeat and reconnection. Unknown results between them do not clear that evidence; a confirmed healthy `ping` does.
-
-Enabling this toggle permits Guard to restart the managed local Commander service. Turning it off keeps observation and alerts running but prevents new automatic restarts; a restart already launched cannot be undone. The setting is saved. It does not unconditionally start a stopped service, repair the cloud, or sign you in again.
-
-The following rules apply to unattended automatic recovery. One-time manual consent does not change them. Before an automatic restart, recovery must be enabled and all of the following must be established:
-
-- Local calls have ended, with complete, readable log coverage.
-- The Commander process tree matches the expected layout and has no extra child processes.
-- The cloud has no pending or running calls.
-- The five-minute cooldown since the previous recovery attempt has elapsed.
-
-Timeouts, expired authentication, unrecognized responses, failed tool probes, and cloud capacity errors do not individually trigger a restart. Post-restart verification also waits for the selected probe interval. Until then, recovery remains unconfirmed. Guard reports success only after the service PID changes and that new service responds to `ping`. That result does not establish that the original business task continued or finished.
-
-These checks cannot cover every independently running background task. Turn off automatic recovery when you need manual control of the service.
+- **Trigger**: Automatic probes must accumulate **three** explicit “device has no live connection” results before recovery is evaluated (longer intervals delay this; unknown results between them do not clear that evidence, while a confirmed healthy `ping` does). Commander still handles its own heartbeat and reconnection.
+- **Four safety checks** (unattended automatic recovery only; one-time manual consent does not change them):
+  1. Local calls have ended, with complete, readable log coverage.
+  2. The Commander process tree matches the expected layout and has no extra child processes.
+  3. The cloud has no pending or running calls.
+  4. The five-minute cooldown since the previous recovery attempt has elapsed.
+- **Does not trigger a restart**: Timeouts, expired authentication, unrecognized responses, failed tool probes, and cloud capacity errors; Guard does not unconditionally start a stopped service, repair the cloud, or sign you in again.
+- **Post-restart verification**: Waits for the selected probe interval while showing recovery as unconfirmed; success is reported only after the service PID changes and the new service responds to `ping` (this does not establish that the original business task continued or finished). These checks cannot cover every independently running background task; turn off automatic recovery when you need manual control.
 
 ### Prevent idle sleep
 
-With “防止闲置睡眠（Guard）” enabled, Guard requests that macOS prevent idle system sleep only while it identifies the Commander service as running. The panel distinguishes an active request, waiting for the service, and an unsuccessful request. Disabling it releases only Guard's own request; other apps, including Commander's own sleep-prevention process, can still keep the Mac awake. The display may turn off, and manual sleep, restart, or other forced sleep is not prevented. This preference survives Guard relaunches and is independent of automatic recovery.
+With **“防止闲置睡眠（Guard）”** enabled, Guard requests that macOS prevent idle system sleep only while it identifies the Commander service as running (the panel distinguishes active, waiting for service, and unsuccessful states). Disabling it releases only Guard's own request; other apps (including Commander's own sleep-prevention process) can still keep the Mac awake. The display may turn off, and manual sleep, restart, or other forced sleep is not prevented. This preference survives relaunches and is independent of automatic recovery.
 
 ## Data and privacy
 
-Guard reads existing credentials and logs without writing or refreshing Commander credentials. Device registration, pending-call checks, and fixed probes use the existing authorization; usage sync uses a dedicated Chrome profile and headless browser without controlling everyday Chrome windows.
-
-Activity records include redacted command summaries, paths, times, and states. Common credentials and inline scripts are hidden, but custom secret formats may not be recognized. Avoid putting sensitive values directly in commands and review records before sharing them.
-
-Guard does not read chat bodies. Probe and tool result bodies, raw error responses, login tokens, raw session identifiers, and usage-account cookies, passwords, tokens, email addresses, or raw responses are not written to its state or decision logs.
+- Guard reads existing credentials and logs without writing or refreshing Commander credentials; usage sync uses a dedicated Chrome profile and headless browser without controlling everyday Chrome windows.
+- Activity records include redacted command summaries, paths, times, and states. Common credentials and inline scripts are hidden, but custom secret formats may not be recognized; avoid putting sensitive values directly in commands and review records before sharing.
+- Guard does not read chat bodies. Probe and tool result bodies, raw error responses, login tokens, raw session identifiers, and usage-account cookies, passwords, tokens, email addresses, or raw responses are not written to its state or decision logs.
 
 <details>
-<summary>Local data files and session attribution</summary>
+<summary>Local data files and session attribution details</summary>
 
 State files live in `~/Library/Application Support/CommanderGuard/`:
 
@@ -218,72 +250,39 @@ State files live in `~/Library/Application Support/CommanderGuard/`:
 | `timeline.jsonl` | Redacted events, capped at 1 MiB with one rotated copy |
 | `channel-incident.json` | Current and recent channel categories, timestamps, backoff, and recovery state |
 | `channel-decisions.jsonl` | Probe and recovery decisions, capped at 512 KiB with one rotated copy |
-| `channel-recovery.json` | Automatic-recovery preference, cooldown and up to five sanitized recovery records; no replayable restart consent |
-| `active-probe-budget.json` | Probe permission, interval and last request time, without credentials; relaunches do not reset it; upgrading an old ledger switches probing OFF |
+| `channel-recovery.json` | Automatic-recovery preference, cooldown, and up to five sanitized recovery records; no replayable restart consent |
+| `active-probe-budget.json` | Probe permission, interval, and last request time, without credentials; relaunches do not reset it; upgrading an old ledger switches probing OFF |
 
 The status snapshot is independent of the one-second UI refresh: critical fault transitions are persisted immediately, regular activity changes at least 10 seconds apart, and stable state receives a 30-second heartbeat. Event JSONL files remain event-driven.
 
-Session attribution accepts only upstream `_meta["openai/session"]` or `origin_context_id`. Raw identifiers are SHA-256 hashed into short anonymous fingerprints. Missing fields produce no attribution label; conflicting fields still show “归属冲突” (attribution conflict). Timing, the foreground chat, terminal processes, and `origin_instance` are not attribution evidence.
+Session attribution accepts only upstream `_meta["openai/session"]` or `origin_context_id`, SHA-256 hashed into short anonymous fingerprints. Missing fields produce no attribution label; conflicting fields still show “归属冲突” (attribution conflict). Timing, the foreground chat, terminal processes, and `origin_instance` are not attribution evidence. Follow [Remote Desktop Commander #12](https://github.com/desktop-commander/remote-desktop-commander/issues/12) and [CHAT-COMMANDER-ATTRIBUTION-REVIEW.md](CHAT-COMMANDER-ATTRIBUTION-REVIEW.md).
 
-The current pairing path still lacks stable session metadata forwarding, so real calls may remain unattributed. Guard shows the tool and operation without repeatedly adding an unconfirmed-attribution label. Follow [Remote Desktop Commander #12](https://github.com/desktop-commander/remote-desktop-commander/issues/12) and [CHAT-COMMANDER-ATTRIBUTION-REVIEW.md](CHAT-COMMANDER-ATTRIBUTION-REVIEW.md).
-
-Guard also reads `~/.claude-server-commander/tool-history.jsonl`, extracting only tool names, actual timestamps, duration, and return state. Argument and result bodies are discarded. That format lacks reliable call IDs, so Guard does not merge it with other records by timing or use it alone to establish that the device is idle.
-
-Missing times and durations in reconstructed history are marked unknown. A returned local call does not establish that the cloud received the result or that the whole ChatGPT task completed.
+Guard also reads `~/.claude-server-commander/tool-history.jsonl`, extracting only tool names, actual timestamps, duration, and return state while discarding argument and result bodies. That format lacks reliable call IDs, so Guard does not merge it with other records by timing or use it alone to establish idleness. Missing times and durations in reconstructed history are marked unknown; a returned local call does not establish that the cloud received the result or that the whole ChatGPT task completed.
 
 </details>
 
 ## Manual checks and development
 
-Run these commands in the project directory. Both probes obey the same switch and shared interval; OFF means no cloud request. When enabled, they use the real connection and may consume quota, without starting automatic recovery. `--probe-tool` sends a read-only tool call.
+Run these from the repository root with `./build/CommanderGuard.app/Contents/MacOS/CommanderGuard`:
 
-```bash
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --probe-channel
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --probe-tool
-```
+| Flag | Purpose and boundaries |
+|---|---|
+| `--probe-channel` / `--probe-tool` | Obeys the active-probe switch and shared interval; when enabled, uses the real connection and may consume quota without starting automatic recovery (`--probe-tool` sends a read-only call) |
+| `--active-probe-status` | Reads the switch, interval, and next allowed time without loading credentials or sending requests |
+| `--self-test` | Offline self-test; does not start the guard or operate the Commander service |
+| `--probe-headless` | Launches one Chrome in a temporary profile on a blank page, runs two checks, verifies no lock remains and foreground app is unchanged; does not access account services |
+| `--preview-ui` `[--preview-dark]` `[--verify-ui]` | Previews or verifies panel layout using fixed redacted sample data; does not start monitoring, recovery, or usage requests, and writes no state |
 
-Read the switch, interval and next allowed time without loading credentials or sending requests:
-
-```bash
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --active-probe-status
-```
-
-The offline self-test does not start the guard or operate the Commander service:
-
-```bash
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --self-test
-```
-
-The headless check starts one Chrome process, runs two checks against the same blank-page target in a temporary profile, and verifies that no lock remains after exit and the foreground app is unchanged. It does not access an account or usage service:
-
-```bash
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --probe-headless
-```
-
-UI previews use fixed sample data. They do not start monitoring, recovery, or usage requests, and do not write state:
-
-```bash
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --preview-ui
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --preview-ui --verify-ui
-./build/CommanderGuard.app/Contents/MacOS/CommanderGuard --preview-ui --preview-dark --verify-ui
-```
-
-The app uses native AppKit. Its blue shield encloses a terminal prompt on a pale gray app-icon tile. The menu bar uses the same monochrome mark, while window marks follow the light/dark palette. App icons are `Assets/AppIcon.png` and `Assets/AppIcon.icns`; the shared vector mark is `Assets/BrandMark.pdf`. Run `swift Assets/GenerateIcon.swift` from the repository root to regenerate all three assets, then `./build.sh` to package them. UI structure draws on [Little Snitch](https://help.obdev.at/littlesnitch6/lsm-overview) and [Stats](https://github.com/exelban/stats).
+The app uses native AppKit. Its blue shield encloses a terminal prompt (`Assets/AppIcon.png`, `Assets/AppIcon.icns`, and shared vector mark `Assets/BrandMark.pdf`). Run `swift Assets/GenerateIcon.swift` from the repository root to regenerate all three assets, then `./build.sh` to package them. UI structure draws on [Little Snitch](https://help.obdev.at/littlesnitch6/lsm-overview) and [Stats](https://github.com/exelban/stats).
 
 ## Uninstall
 
-For an installation made with the installer, run this from the project directory:
-
-```bash
-./uninstall.sh
-```
-
-It removes the Guard app, desktop shortcut, and login LaunchAgent, preserving project source, state, and logs. If you only run `build/CommanderGuard.app`, quit it and delete the build output.
+For an installation made with the installer, run `./uninstall.sh` from the project directory (removes the Guard app, desktop shortcut, and login LaunchAgent while preserving source, state, and logs). If you only run `build/CommanderGuard.app`, quit it and delete the build output.
 
 ## Project documentation
 
 - [TODO.md](TODO.md): priorities and acceptance criteria. Unfinished items are not current capabilities.
-- [PROBE-QUOTA-REVIEW.md](PROBE-QUOTA-REVIEW.md): probe cadence, measured usage comparisons and alternatives; unproven billing assumptions are marked as such.
+- [PROBE-QUOTA-REVIEW.md](PROBE-QUOTA-REVIEW.md): probe cadence, measured usage comparisons, and alternatives; unproven billing assumptions are marked as such.
 - [CHAT-COMMANDER-ATTRIBUTION-REVIEW.md](CHAT-COMMANDER-ATTRIBUTION-REVIEW.md): session attribution and upstream metadata gaps.
 - [CHAT-LIVENESS-REVIEW.md](CHAT-LIVENESS-REVIEW.md): ChatGPT answer streams and connection keepalive review.
 - [DIAGNOSIS.md](DIAGNOSIS.md): historical timeout diagnosis.
