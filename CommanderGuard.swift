@@ -2865,7 +2865,10 @@ struct RecoveryAttemptRecord: Codable {
     var business = "unknown"
 
     var valid: Bool {
-        ["automatic", "manual", "external"].contains(source) && oldPID > 0 && affectedCount >= 0 && affectedCount <= 10000 &&
+        let manualStart = oldPID == 0 && source == "manual" && oldStarted.isEmpty && affectedCount == 0 &&
+            (newPID.map { $0 > 1 } ?? true)
+        return ["automatic", "manual", "external"].contains(source) && (oldPID > 0 || manualStart) &&
+        affectedCount >= 0 && affectedCount <= 10000 &&
         oldStarted.count <= 32 && (newStarted?.count ?? 0) <= 32 &&
         ["started", "launch_failed", "exit_failed", "pid_unchanged", "changed", "observed"].contains(execution) &&
         ["unknown", "changed", "unconfirmed"].contains(service) &&
@@ -3378,17 +3381,10 @@ enum CommanderProcessTree {
         return process.terminationStatus == 0 && safe(String(data: data, encoding: .utf8) ?? "", servicePID: servicePID, home: home)
     }
 
-    static func managedRoot(servicePID: Int32) -> Bool {
-        let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.environment = ProcessInfo.processInfo.environment.merging(["LC_ALL": "C"]) { _, new in new }
-        process.arguments = ["-p", String(servicePID), "-o", "command="]
-        let output = Pipe(); process.standardOutput = output; process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return false }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { if process.isRunning { process.terminate() } }
-        let data = output.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()
-        guard process.terminationStatus == 0, data.count < 4096,
-              let command = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-        return validRoot(command, home: FileManager.default.homeDirectoryForCurrentUser.path)
+    static func managedRoot(servicePID: Int32, timeout: TimeInterval = 3) -> Bool {
+        guard let result = LocalCommand.run("/bin/ps", ["-p", String(servicePID), "-o", "command="], timeout: timeout),
+              result.status == 0, result.output.utf8.count < 4096 else { return false }
+        return validRoot(result.output, home: FileManager.default.homeDirectoryForCurrentUser.path)
     }
 
     static func safe(_ text: String, servicePID: Int32, home: String) -> Bool {
@@ -3418,8 +3414,10 @@ enum CommanderProcessTree {
     }
 
     private static func validRoot(_ command: String, home: String) -> Bool {
-        let args = command.split(whereSeparator: \.isWhitespace).map(String.init)
-        return args.count == 3 && validNode(args[0], home: home) && args[1] == "\(home)/.local/share/remote-desktop-commander/node_modules/@wonderwhy-er/desktop-commander/dist/index.js" && args[2] == "remote"
+        validRootArguments(command.split(whereSeparator: \.isWhitespace).map(String.init), home: home)
+    }
+    static func validRootArguments(_ args: [String], home: String) -> Bool {
+        args.count == 3 && validNode(args[0], home: home) && args[1] == "\(home)/.local/share/remote-desktop-commander/node_modules/@wonderwhy-er/desktop-commander/dist/index.js" && args[2] == "remote"
     }
     private static func validMCPChild(_ command: String, home: String) -> Bool {
         let args = command.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -3431,6 +3429,175 @@ enum CommanderProcessTree {
     private static func validCaffeinate(_ command: String, parent: Int32) -> Bool {
         let args = command.split(whereSeparator: \.isWhitespace).map(String.init)
         return (args.first == "caffeinate" || args.first == "/usr/bin/caffeinate") && args.count == 3 && args[1] == "-w" && args[2] == String(parent)
+    }
+}
+
+private struct LocalCommand {
+    let status: Int32
+    let output: String
+
+    static func run(_ executable: String, _ arguments: [String], timeout: TimeInterval = 3,
+                    captureErrors: Bool = false) -> LocalCommand? {
+        guard timeout > 0 else { return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(["LC_ALL": "C"]) { _, new in new }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = captureErrors ? pipe : FileHandle.nullDevice
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return nil }
+        do { try process.run() } catch { return nil }
+        defer { if process.isRunning { process.terminate() } }
+        var data = Data(), buffer = [UInt8](repeating: 0, count: 8192)
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if count > 0 {
+                data.append(contentsOf: buffer.prefix(count))
+                guard data.count <= 256 * 1024 else { return nil }
+            } else if count == 0 && !process.isRunning {
+                guard let output = String(data: data, encoding: .utf8) else { return nil }
+                return LocalCommand(status: process.terminationStatus, output: output)
+            } else if count == 0 || errno == EAGAIN || errno == EINTR {
+                Thread.sleep(forTimeInterval: min(0.01, max(0, deadline - ProcessInfo.processInfo.systemUptime)))
+            } else { return nil }
+        }
+        return nil
+    }
+}
+
+private struct ManagedServiceLaunchAgent {
+    static let label = "com.wuwendi.remote-desktop-commander"
+    let home: URL
+    let uid: uid_t
+    static var current: Self { Self(home: FileManager.default.homeDirectoryForCurrentUser, uid: getuid()) }
+    var domain: String { "gui/\(uid)" }
+    var target: String { "\(domain)/\(Self.label)" }
+    var plist: URL { home.appendingPathComponent("Library/LaunchAgents/\(Self.label).plist") }
+
+    enum Method: String { case bootstrap, kickstart }
+    enum State { case running(Int32), stopped(String), unloaded }
+    struct Plan {
+        let method: Method
+        let fingerprint: String
+        var identity: String { "\(method.rawValue)|\(fingerprint)" }
+    }
+    enum Failure: String, LocalizedError {
+        case plist = "固定 LaunchAgent 的 plist 缺失、权限不安全或无法解析"
+        case definition = "固定 LaunchAgent 的标签或启动命令不匹配"
+        case preferences = "无法确认 macOS 启动项的启用状态"
+        case disabled = "固定 LaunchAgent 已在 macOS 中禁用"
+        case unknown = "无法确认固定 LaunchAgent 在 launchd 中的状态"
+        case running = "服务已恢复运行，无需启动"
+        case loadedDefinition = "launchd 已加载的服务路径或命令与校验通过的 plist 不匹配"
+        var errorDescription: String? { rawValue }
+    }
+
+    static func runLaunchctl(_ args: [String], timeout: TimeInterval = 3) -> LocalCommand? {
+        LocalCommand.run("/bin/launchctl", args, timeout: timeout, captureErrors: true)
+    }
+
+    func state(from result: LocalCommand?) -> State? {
+        guard let result else { return nil }
+        let lines = result.output.split(separator: "\n").map(String.init)
+        if result.status != 0 {
+            let missing = "Could not find service \"\(Self.label)\" in domain for user gui: \(uid)"
+            return lines.contains(missing) ? .unloaded : nil
+        }
+        guard lines.first == "\(target) = {", lines.last == "}" else { return nil }
+        let states = lines.filter { $0.hasPrefix("\tstate = ") }
+        let pids = lines.filter { $0.hasPrefix("\tpid = ") }
+        if states == ["\tstate = running"], pids.count == 1, let pid = Int32(pids[0].dropFirst("\tpid = ".count)), pid > 1 {
+            return .running(pid)
+        }
+        if states == ["\tstate = not running"], pids.isEmpty { return .stopped(result.output) }
+        return nil
+    }
+
+    func prepare(query: ([String]) -> LocalCommand? = { Self.runLaunchctl($0) }) throws -> Plan {
+        let definition = try readPlist()
+        try checkEnabled(query(["print-disabled", domain]))
+        switch state(from: query(["print", target])) {
+        case .running: throw Failure.running
+        case .unloaded: return Plan(method: .bootstrap, fingerprint: definition.fingerprint)
+        case .stopped(let output):
+            let lines = output.split(separator: "\n").map(String.init)
+            let paths = lines.filter { $0.hasPrefix("\tpath = ") }
+            let programs = lines.filter { $0.hasPrefix("\tprogram = ") }
+            let argumentBlocks = lines.indices.filter { lines[$0] == "\targuments = {" }
+            let expectedArguments = definition.arguments.map { "\t\t" + $0 } + ["\t}"]
+            guard paths == ["\tpath = \(plist.path)"],
+                  programs.isEmpty || programs == ["\tprogram = \(definition.arguments[0])"],
+                  !lines.contains("\tcontroller-supplied arguments = {"),
+                  argumentBlocks.count == 1,
+                  Array(lines.dropFirst(argumentBlocks[0] + 1).prefix(expectedArguments.count)) == expectedArguments else {
+                throw Failure.loadedDefinition
+            }
+            return Plan(method: .kickstart, fingerprint: definition.fingerprint)
+        case nil: throw Failure.unknown
+        }
+    }
+
+    func startArguments(for method: Method) -> [String] {
+        switch method {
+        case .bootstrap: return ["bootstrap", domain, plist.path]
+        case .kickstart: return ["kickstart", target]
+        }
+    }
+
+    func plistMatches(_ plan: Plan) -> Bool { (try? readPlist().fingerprint) == plan.fingerprint }
+
+    private func checkEnabled(_ result: LocalCommand?) throws {
+        guard let result, result.status == 0 else { throw Failure.preferences }
+        let lines = result.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if lines == ["disabled services = (no disabled services)"] { return }
+        guard lines.first == "disabled services = {", lines.last == "}" else { throw Failure.preferences }
+        let prefix = "\"\(Self.label)\""
+        var matched = false
+        for line in lines.dropFirst().dropLast() {
+            let fields = line.components(separatedBy: " => ")
+            guard fields.count == 2, fields[0].first == "\"", fields[0].last == "\"",
+                  ["enabled", "disabled", "true", "false"].contains(fields[1]) else { throw Failure.preferences }
+            if fields[0] == prefix {
+                if fields[1] == "disabled" || fields[1] == "true" { throw Failure.disabled }
+                guard !matched else { throw Failure.preferences }
+                matched = true
+            }
+        }
+    }
+
+    private func readPlist() throws -> (arguments: [String], fingerprint: String) {
+        func identity(_ info: stat) -> String {
+            "\(info.st_dev):\(info.st_ino):\(info.st_uid):\(info.st_mode):\(info.st_size):" +
+            "\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+        }
+        func safe(_ info: stat) -> Bool {
+            info.st_mode & S_IFMT == S_IFREG && info.st_uid == uid && info.st_mode & 0o022 == 0 &&
+            (1...65536).contains(info.st_size)
+        }
+        var pathInfo = stat(), openedInfo = stat()
+        guard lstat(plist.path, &pathInfo) == 0, safe(pathInfo) else { throw Failure.plist }
+        let fd = open(plist.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw Failure.plist }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let original = identity(pathInfo)
+        guard fstat(fd, &openedInfo) == 0, safe(openedInfo), identity(openedInfo) == original,
+              let data = try? handle.read(upToCount: 65537), data.count == openedInfo.st_size,
+              lstat(plist.path, &pathInfo) == 0, identity(pathInfo) == original,
+              let definition = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            throw Failure.plist
+        }
+        guard definition["Label"] as? String == Self.label,
+              let arguments = definition["ProgramArguments"] as? [String],
+              CommanderProcessTree.validRootArguments(arguments, home: home.path),
+              arguments.allSatisfy({ !$0.contains(where: \.isWhitespace) && !$0.contains("\0") }),
+              arguments[0].dropFirst("\(home.path)/.nvm/versions/node/".count)
+                .range(of: #"^v[0-9][^/]*/bin/node$"#, options: .regularExpression) != nil,
+              definition["Program"] == nil || definition["Program"] as? String == arguments[0],
+              definition["BundleProgram"] == nil, definition["RootDirectory"] == nil else { throw Failure.definition }
+        return (arguments, "\(original)|\(SHA256.hash(data: data))")
     }
 }
 
@@ -3550,6 +3717,81 @@ extension ISO8601DateFormatter {
     }
     static func parse(_ value: String) -> Date? { flex.date(from: value) ?? plain.date(from: value) }
     static var plain: ISO8601DateFormatter { threadFormatter("iso.plain") { ISO8601DateFormatter() } }
+}
+
+private func selfTestManagedLaunchAgent(dir: URL) {
+    let probe = LocalCommand.run("/usr/bin/printf", ["offline\\n"], captureErrors: true)
+    precondition(probe?.status == 0 && probe?.output == "offline\n")
+    let agent = ManagedServiceLaunchAgent(home: dir.appendingPathComponent("fake-home"), uid: getuid())
+    try! FileManager.default.createDirectory(at: agent.plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let arguments = [
+        "\(agent.home.path)/.nvm/versions/node/v22.0.0/bin/node",
+        "\(agent.home.path)/.local/share/remote-desktop-commander/node_modules/@wonderwhy-er/desktop-commander/dist/index.js",
+        "remote"
+    ]
+    let label = ManagedServiceLaunchAgent.label
+    let unloaded = LocalCommand(status: 113, output: "Bad request.\nCould not find service \"\(label)\" in domain for user gui: \(agent.uid)\n")
+    let enabled = LocalCommand(status: 0, output: "disabled services = (no disabled services)\n")
+    func query(_ args: [String], status: LocalCommand = unloaded, preferences: LocalCommand = enabled) -> LocalCommand? {
+        if args == ["print-disabled", agent.domain] { return preferences }
+        precondition(args == ["print", agent.target])
+        return status
+    }
+    func writePlist(label: String = label, args: [String] = arguments, program: String? = nil) {
+        var values: [String: Any] = ["Label": label, "ProgramArguments": args]
+        if let program { values["Program"] = program }
+        let data = try! PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
+        try! data.write(to: agent.plist, options: .atomic)
+        precondition(chmod(agent.plist.path, 0o644) == 0)
+    }
+    func failure(_ expected: ManagedServiceLaunchAgent.Failure, status: LocalCommand = unloaded, preferences: LocalCommand = enabled) {
+        do {
+            _ = try agent.prepare { query($0, status: status, preferences: preferences) }
+            preconditionFailure("Unsafe LaunchAgent preflight passed")
+        } catch {
+            precondition(error as? ManagedServiceLaunchAgent.Failure == expected, "Unexpected LaunchAgent preflight failure")
+        }
+    }
+    failure(.plist)
+    let linkedFile = dir.appendingPathComponent("other.plist")
+    writePlist()
+    try! FileManager.default.moveItem(at: agent.plist, to: linkedFile)
+    try! FileManager.default.createSymbolicLink(at: agent.plist, withDestinationURL: linkedFile)
+    failure(.plist)
+    try! FileManager.default.removeItem(at: agent.plist)
+    try! Data("invalid plist".utf8).write(to: agent.plist)
+    failure(.plist)
+    writePlist(label: "invalid.example")
+    failure(.definition)
+    writePlist(args: [arguments[0], arguments[1], "local"])
+    failure(.definition)
+    writePlist(program: "/bin/sh")
+    failure(.definition)
+    writePlist()
+    precondition(chmod(agent.plist.path, 0o664) == 0)
+    failure(.plist)
+    precondition(chmod(agent.plist.path, 0o646) == 0)
+    failure(.plist)
+    precondition(chmod(agent.plist.path, 0o644) == 0)
+
+    let bootstrap = try! agent.prepare { query($0) }
+    precondition(bootstrap.method == .bootstrap && agent.startArguments(for: bootstrap.method) == ["bootstrap", agent.domain, agent.plist.path])
+    precondition(agent.plistMatches(bootstrap))
+    writePlist(program: arguments[0])
+    precondition(!agent.plistMatches(bootstrap))
+    let argumentLines = arguments.map { "\t\t" + $0 }.joined(separator: "\n")
+    let stopped = "\(agent.target) = {\n\tpath = \(agent.plist.path)\n\tstate = not running\n\tprogram = \(arguments[0])\n\targuments = {\n\(argumentLines)\n\t}\n}"
+    let kickstart = try! agent.prepare { query($0, status: LocalCommand(status: 0, output: stopped)) }
+    precondition(kickstart.method == .kickstart && agent.startArguments(for: kickstart.method) == ["kickstart", agent.target])
+    let mismatched = stopped.replacingOccurrences(of: "\tprogram = \(arguments[0])", with: "\tprogram = /bin/sh")
+    failure(.loadedDefinition, status: LocalCommand(status: 0, output: mismatched))
+    let running = stopped.replacingOccurrences(of: "\tstate = not running", with: "\tstate = running\n\tpid = 1200")
+    failure(.running, status: LocalCommand(status: 0, output: running))
+    failure(.unknown, status: LocalCommand(status: 113, output: "Could not find domain for user gui: \(agent.uid)"))
+    failure(.preferences, preferences: LocalCommand(status: 0, output: "unexpected"))
+    for value in ["disabled", "true"] {
+        failure(.disabled, preferences: LocalCommand(status: 0, output: "disabled services = {\n\t\"\(label)\" => \(value)\n}\n"))
+    }
 }
 
 private func selfTestSessionAttributionParser() {
@@ -4093,6 +4335,7 @@ func selfTest() {
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     selfTestActiveProbeBudget(dir: dir, now: now)
+    selfTestManagedLaunchAgent(dir: dir)
     let ledgerFile = dir.appendingPathComponent("recovery.json")
     let recordFile = dir.appendingPathComponent("recovery-record.json")
     var recordLedger = ChannelRecoveryLedger()
@@ -4104,6 +4347,13 @@ func selfTest() {
     let reloadedRecord = ChannelRecoveryLedger.load(from: recordFile)
     precondition(reloadedRecord.recent.first?.source == "manual" && reloadedRecord.recent.first?.affectedCount == 4)
     precondition(reloadedRecord.recent.first?.verificationStage == nil && reloadedRecord.recent.first?.business == "unknown")
+    var startRecord = RecoveryAttemptRecord(source: "manual", startedAt: now, oldPID: 0, oldStarted: "", affectedCount: 0)
+    startRecord.newPID = 301; startRecord.service = "changed"; startRecord.execution = "changed"
+    recordLedger.begin(startRecord)
+    precondition(recordLedger.save(to: recordFile))
+    let reloadedStart = ChannelRecoveryLedger.load(from: recordFile)
+    precondition(reloadedStart.recent.map(\.oldPID) == [0, 101] && reloadedStart.recent.first?.newPID == 301)
+    precondition(!RecoveryAttemptRecord(source: "automatic", startedAt: now, oldPID: 0, oldStarted: "", affectedCount: 0).valid)
     precondition(ManualVerificationStage.begin("ping") == "ping_submitted")
     precondition(ManualVerificationStage.afterResult("ping_submitted", submitted: true) == "tool")
     precondition(ManualVerificationStage.begin("tool") == "tool_submitted")
@@ -4825,7 +5075,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private var panelRecoveryToggle: NSSwitch?
     private var panelRecoveryStatus: NSTextField?
     private var panelManualRestart: NSButton?
+    private var panelManualRecoveryDescription: NSTextField?
     private var manualPreparing = false
+    private var manualStartFeedback: String?
     private var manualVerificationBusy = false
     private var panelWakeStatus: NSTextField?
     private var panelWakeToggle: NSSwitch?
@@ -4958,8 +5210,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     }
     private func poll() {
         DispatchQueue.global(qos: .utility).async {
-            let pid = self.servicePID()
-            DispatchQueue.main.async { self.snapshot.service = pid == nil ? "未运行" : "运行中"; self.updateGuard(); self.render() }
+            let agent = ManagedServiceLaunchAgent.current
+            let service: String
+            switch agent.state(from: ManagedServiceLaunchAgent.runLaunchctl(["print", agent.target])) {
+            case .running: service = "运行中"
+            case .stopped, .unloaded: service = "未运行"
+            case nil: service = "未知"
+            }
+            DispatchQueue.main.async { self.snapshot.service = service; self.updateGuard(); self.render() }
         }
         snapshot.checked = Date()
         Monitor.shared.check { state, seen, error in
@@ -4972,12 +5230,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         }
         render()
     }
-    private func auditChannel(kind: String, result: String, action: String? = nil, at: Date = Date()) {
-        guard !previewMode else { return }
+    @discardableResult
+    private func auditChannel(kind: String, result: String, action: String? = nil, at: Date = Date()) -> Bool {
+        guard !previewMode else { return false }
         let record = ChannelDecisionRecord(at: at, kind: kind, result: result,
                                            category: channelIncident.activeCategory?.rawValue ?? channelIncident.recentCategory?.rawValue,
                                            explicitDisconnects: watchdog.failures, action: action)
-        _ = channelDecisionJournal.append(record)
+        return channelDecisionJournal.append(record)
     }
 
     private func saveChannelIncident() {
@@ -5316,11 +5575,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     }
     @objc private func manualRestart() {
         guard !previewMode, !manualPreparing, !watchdog.recovering, !recoveryLaunched else { return }
+        if snapshot.service == "未运行" { prepareManualStart(); return }
+        guard snapshot.service == "运行中" else { return }
         guard !manualVerificationBusy, !channelBusy, !manualPingBusy else {
             manualCheckBlocked("已有云端检查进行中；暂不重复重启"); return
         }
         guard recoveryLedger.canAttempt(at: Date()) else { manualCheckBlocked("上次重启后仍在五分钟冷却期"); return }
-        manualPreparing = true; render()
+        manualStartFeedback = nil; manualPreparing = true; render()
         DispatchQueue.global(qos: .utility).async {
             let impact = self.servicePID().flatMap(RestartImpact.capture(servicePID:))
             DispatchQueue.main.async {
@@ -5336,6 +5597,162 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 }
             }
         }
+    }
+    private var manualStartBusy: Bool {
+        watchdog.recovering || recoveryLaunched || manualVerificationBusy || channelBusy || manualPingBusy
+    }
+    private func manualStartBlocked(_ reason: String) {
+        manualPreparing = false
+        manualStartFeedback = reason
+        render()
+    }
+    private func checkedManualStart(_ agent: ManagedServiceLaunchAgent) throws -> ManagedServiceLaunchAgent.Plan {
+        guard servicePID(timeout: 3) == nil else { throw ManagedServiceLaunchAgent.Failure.running }
+        return try agent.prepare()
+    }
+    private func prepareManualStart() {
+        guard !manualStartBusy, recoveryLedger.canAttempt(at: Date()) else {
+            manualStartBlocked("已有操作进行中或仍在五分钟冷却期，未启动"); return
+        }
+        manualStartFeedback = nil
+        manualPreparing = true
+        render()
+        let agent = ManagedServiceLaunchAgent.current
+        DispatchQueue.global(qos: .utility).async {
+            let prepared = Result { try self.checkedManualStart(agent) }
+            DispatchQueue.main.async {
+                switch prepared {
+                case .success(let plan): self.confirmManualStart(agent, plan: plan)
+                case .failure(let error): self.manualStartBlocked(error.localizedDescription)
+                }
+            }
+        }
+    }
+    private func confirmManualStart(_ agent: ManagedServiceLaunchAgent, plan: ManagedServiceLaunchAgent.Plan) {
+        guard !manualStartBusy, recoveryLedger.canAttempt(at: Date()) else {
+            manualStartBlocked("恢复状态或冷却期已变化，未启动"); return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "启动本机 Commander 服务？"
+        alert.informativeText = "固定 LaunchAgent：\(ManagedServiceLaunchAgent.label)\nplist 校验通过。启动方式：\(plan.method.rawValue)。\n\n本次授权在 60 秒内有效。自动恢复和主动探测设置不变。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "确认启动")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "启动后各执行一次 ping 和 list_sessions（可能消耗额度；共用探测间隔）"
+        alert.suppressionButton?.state = .off
+        let displayedAt = Date()
+        let expires = ProcessInfo.processInfo.systemUptime + 60
+        guard alert.runModal() == .alertSecondButtonReturn else { manualPreparing = false; render(); return }
+        guard ProcessInfo.processInfo.systemUptime < expires else {
+            manualStartBlocked("本次启动授权已过期"); return
+        }
+        let verify = alert.suppressionButton?.state == .on
+        DispatchQueue.global(qos: .utility).async {
+            let fresh: ManagedServiceLaunchAgent.Plan
+            do { fresh = try self.checkedManualStart(agent) }
+            catch { DispatchQueue.main.async { self.manualStartBlocked(error.localizedDescription) }; return }
+            guard let record = DispatchQueue.main.sync(execute: {
+                self.reserveManualStart(plan: plan, fresh: fresh, displayedAt: displayedAt, expires: expires)
+            }) else { return }
+
+            let execution: String
+            let detail: String
+            var instance: (pid: Int32, started: String?)?
+            let current = Result { try agent.prepare() }
+            if case .failure(let error) = current {
+                execution = "launch_failed"; detail = error.localizedDescription
+            } else if (try? current.get().identity) != fresh.identity || !agent.plistMatches(fresh) ||
+                        ProcessInfo.processInfo.systemUptime >= expires || !(0...60).contains(Date().timeIntervalSince(displayedAt)) {
+                execution = "launch_failed"; detail = "授权已过期或固定启动项已变化，未启动"
+            } else if let command = ManagedServiceLaunchAgent.runLaunchctl(agent.startArguments(for: fresh.method), timeout: 5) {
+                if command.status == 0 {
+                    instance = self.waitForManualStart()
+                    execution = instance == nil ? "pid_unchanged" : "changed"
+                    detail = instance == nil ? "启动命令已返回，10 秒内未确认固定服务进程" : "固定服务已启动"
+                } else {
+                    execution = "exit_failed"; detail = "launchctl 启动命令失败"
+                }
+            } else {
+                execution = "launch_failed"; detail = "launchctl 无法运行或结果未知"
+            }
+            let observed = instance
+            DispatchQueue.main.async {
+                self.finishManualStart(record, execution: execution, instance: observed, detail: detail, verify: verify)
+            }
+        }
+    }
+    private func reserveManualStart(plan: ManagedServiceLaunchAgent.Plan, fresh: ManagedServiceLaunchAgent.Plan,
+                                    displayedAt: Date, expires: TimeInterval) -> RecoveryAttemptRecord? {
+        let now = Date()
+        guard manualPreparing, !previewMode, !manualStartBusy, recoveryLedger.canAttempt(at: now) else {
+            manualStartBlocked("恢复状态或冷却期已变化，未启动"); return nil
+        }
+        var grant = ManualRestartGrant(identity: plan.identity, issuedAt: displayedAt)
+        guard ProcessInfo.processInfo.systemUptime < expires, grant.consume(matching: fresh.identity, now: now) else {
+            manualStartBlocked("授权已过期或固定启动项已变化，未启动"); return nil
+        }
+        let record = RecoveryAttemptRecord(source: "manual", startedAt: now, oldPID: 0, oldStarted: "", affectedCount: 0)
+        var next = recoveryLedger
+        next.begin(record)
+        guard auditChannel(kind: "recovery_decision", result: "manual_start_authorized", action: fresh.method.rawValue, at: now),
+              next.save(to: recoveryURL) else {
+            manualStartBlocked("无法保存恢复记录或决策日志，未启动"); return nil
+        }
+        recoveryLedger = next
+        manualPreparing = false
+        watchdog.recovering = true
+        recoveryLaunched = true
+        manualStartFeedback = "正在启动固定 Commander 服务"
+        render()
+        return record
+    }
+    private func waitForManualStart() -> (pid: Int32, started: String?)? {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        func remaining() -> TimeInterval { max(0, deadline - ProcessInfo.processInfo.systemUptime) }
+        while remaining() > 0 {
+            if let pid = servicePID(timeout: min(3, remaining())),
+               CommanderProcessTree.managedRoot(servicePID: pid, timeout: min(3, remaining())) {
+                let birth = LocalCommand.run("/bin/ps", ["-p", String(pid), "-o", "lstart="], timeout: min(3, remaining()))
+                let words = birth?.output.split(whereSeparator: \.isWhitespace) ?? []
+                let started = words.joined(separator: " ")
+                return (pid, birth?.status == 0 && words.count == 5 && started.count <= 32 ? started : nil)
+            }
+            Thread.sleep(forTimeInterval: min(0.25, remaining()))
+        }
+        return nil
+    }
+    private func finishManualStart(_ record: RecoveryAttemptRecord, execution: String, instance: (pid: Int32, started: String?)?,
+                                   detail: String, verify: Bool) {
+        watchdog.recovering = false
+        recoveryLaunched = false
+        let now = Date()
+        let queueVerification = verify && instance?.started != nil
+        var next = recoveryLedger
+        let updated = next.updateManual(matching: record) {
+            $0.finishedAt = now; $0.execution = execution
+            $0.newPID = instance?.pid; $0.newStarted = instance?.started
+            $0.service = instance == nil ? "unconfirmed" : "changed"
+            $0.channel = queueVerification ? "waiting" : "unknown"
+            $0.tool = queueVerification ? "waiting" : "unknown"
+            $0.verificationStage = queueVerification ? "ping" : nil
+        }
+        let saved = updated && next.save(to: recoveryURL)
+        if saved { recoveryLedger = next }
+        auditChannel(kind: "recovery", result: "manual_start_\(execution)", action: "observe_service", at: now)
+        var feedback = detail
+        if let instance {
+            snapshot.service = "运行中"
+            snapshot.channelState = "恢复尚未确认"
+            snapshot.channelDetail = "固定服务已启动，消息通道尚未验证"
+            updateGuard()
+            feedback += " · PID \(instance.pid)"
+            if verify && instance.started == nil { feedback += " · 无法绑定服务实例，未安排联网验证" }
+        }
+        if !saved { feedback += " · 恢复结果写入失败" }
+        manualStartFeedback = feedback
+        lastRecoveryOutcome = feedback
+        render()
     }
     private func confirmManualRestart(impact: RestartImpact, cloudIdle: Bool?) {
         guard !watchdog.recovering, recoveryLedger.canAttempt(at: Date()) else {
@@ -5542,7 +5959,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private func resultMessageForMissingRecoveryProbe(_ result: ChannelProbeResult) -> String {
         switch result { case .healthy, .noLiveConnection: return "本次运行未观察到恢复后 ping 结果"; case .unknown(let message): return message }
     }
-    private func servicePID() -> Int32? {
+    private func servicePID(timeout: TimeInterval? = nil) -> Int32? {
+        if let timeout {
+            let agent = ManagedServiceLaunchAgent.current
+            if case .running(let pid) = agent.state(from: ManagedServiceLaunchAgent.runLaunchctl(["print", agent.target], timeout: timeout)) {
+                return pid
+            }
+            return nil
+        }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = ["print", "gui/\(getuid())/com.wuwendi.remote-desktop-commander"]
         let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
@@ -5556,7 +5980,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private func recordExternalRestart(oldPID: Int32, newPID: Int32) {
         guard !watchdog.recovering, !recoveryLaunched,
               !(ownRestartObserved.map { $0.old == oldPID && $0.new == newPID } ?? false),
-              !(recoveryLedger.recent.first.map { $0.source != "external" && $0.oldPID == oldPID && $0.newPID == newPID } ?? false),
+              !(recoveryLedger.recent.first.map { $0.source != "external" && ($0.oldPID == oldPID || $0.oldPID == 0) && $0.newPID == newPID } ?? false),
               !(recoveryLedger.recent.first.map { $0.source == "external" && $0.oldPID == oldPID && $0.newPID == newPID } ?? false),
               let impact = RestartImpact.capture(servicePID: newPID) else { return }
         var next = recoveryLedger
@@ -6744,26 +7168,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
 
         var datedSections: [(date: Date, title: String, rows: [(String, String)])] = []
 
+        let serviceStopped = snapshot.service == "未运行"
         let manualBlock: String?
-        if manualPreparing { manualBlock = "正在核对影响范围" }
+        if manualPreparing { manualBlock = serviceStopped ? "正在核对启动条件" : "正在核对影响范围" }
         else if watchdog.recovering || recoveryLaunched { manualBlock = "已有恢复进行中" }
         else if manualVerificationBusy || channelBusy || manualPingBusy { manualBlock = "已有云端检查进行中" }
         else if !recoveryLedger.canAttempt(at: Date()) { manualBlock = "五分钟冷却中" }
-        else if snapshot.service != "运行中" { manualBlock = "等待固定 Commander 服务运行" }
+        else if !serviceStopped && snapshot.service != "运行中" { manualBlock = "等待确认服务状态" }
         else { manualBlock = nil }
         let localBarrier = snapshot.activity.activeCount > 0 ? "本机调用进行中 \(snapshot.activity.activeCount) 次" :
             activitySafeForRecovery(snapshot.activity) ? "本机日志可判断近期调用已结束" : "本机调用或日志状态未知：\(activityDeferralReason(snapshot.activity))"
-        let manualHint = "明确断链 \(watchdog.failures)/3；未知结果不计入自动重启。自动恢复：\(recoveryAvailability())。\n\(localBarrier)；后台进程需另行核对，点击按钮读取影响范围。\n共享探测：\(activeProbeStatus.display)。\n\(manualBlock ?? "逐次确认中断范围；可选择仅本机重启或再各检查一次通道与工具。")"
+        let manualContext = serviceStopped ? "启动前核对固定 LaunchAgent、macOS 禁用偏好和服务状态。" :
+            "\(localBarrier)；后台进程需另行核对，点击按钮读取影响范围。"
+        let manualReady = serviceStopped ? "逐次确认启动；可另选通道和工具验证。" :
+            "逐次确认中断范围；可选择仅本机重启或再各检查一次通道与工具。"
+        let manualHint = "明确断链 \(watchdog.failures)/3；未知结果不计入自动重启。自动恢复：\(recoveryAvailability())。\n\(manualContext)\n共享探测：\(activeProbeStatus.display)。\n\(manualBlock ?? manualReady)"
+            + (manualStartFeedback.map { "\n\($0)" } ?? "")
 
         if let record = recoveryLedger.recent.first {
             let source = ["automatic": "自动恢复", "manual": "人工授权", "external": "外部变化"][record.source] ?? "未知来源"
-            let execution = ["started": "执行结果未知", "launch_failed": "启动失败", "exit_failed": "命令失败", "pid_unchanged": "未确认进程变化", "changed": "命令完成并观察到新 PID", "observed": "观察到外部变化"][record.execution] ?? "未知"
+            let execution = ["started": "执行结果未知", "launch_failed": record.oldPID == 0 ? "启动结果未确认" : "启动失败", "exit_failed": "命令失败", "pid_unchanged": record.oldPID == 0 ? "未确认启动进程" : "未确认进程变化", "changed": "命令完成并观察到新 PID", "observed": "观察到外部变化"][record.execution] ?? "未知"
             let service = record.service == "changed" ? "固定服务新实例已确认" : "固定服务变化未确认"
+            let process = record.oldPID == 0 ? "未运行 → \(record.newPID.map { "新 PID \($0)" } ?? "启动未确认")" :
+                "原 PID \(record.oldPID) → \(record.newPID.map(String.init) ?? "未确认") · 预计影响 \(record.affectedCount) 个进程"
             let channel = ["healthy": "ping 成功", "offline": "设备仍离线", "failed": "检查失败或未知", "waiting": "等待共享探测间隔", "unknown": "未验证"][record.channel] ?? "未知"
             let tool = ["verified": "list_sessions 已执行", "failed": "检查失败或未知", "waiting": "等待后续共享探测间隔", "unknown": "未验证"][record.tool] ?? "未知"
             datedSections.append((record.startedAt, "最近恢复 · \(source)", [
                 ("开始", displayEvidenceTime(record.startedAt)),
-                ("进程", "原 PID \(record.oldPID) → \(record.newPID.map(String.init) ?? "未确认") · 预计影响 \(record.affectedCount) 个进程"),
+                ("进程", process),
                 ("执行", execution), ("本机服务", service), ("消息通道", channel), ("工具执行", tool),
                 ("原业务", "状态未知；Guard 不会自动重放原任务，请人工核对")
             ]))
@@ -6825,8 +7257,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         let structure = [timelineText.map { _ in "事件" }] + details.map { [$0.0] + $0.1.map(\.0) }
         let values = timelineText.flatMap { [$0.0, $0.1, $0.2] } + details.flatMap { $0.1.map(\.1) }
         let restartEnabled = !previewMode && manualBlock == nil
+        let recoveryTitle = serviceStopped ? "人工授权启动本机服务…" : "人工授权重启本机服务…"
+        let recoveryTip = serviceStopped ? "校验固定的 LaunchAgent 后请求本次启动授权。" :
+            "先读取固定服务和受影响进程，再逐次确认中断；无需开启自动恢复或常规云端探测。"
+        let recoveryDescription = serviceStopped ? "启动本机服务后，可另行验证消息通道和工具执行。" :
+            "重启本机服务不保证修复上游问题，必须先核对当前调用和后台影响。"
+        let configureRecoveryButton: (NSButton) -> Void = {
+            if $0.title != recoveryTitle { $0.title = recoveryTitle }
+            $0.toolTip = recoveryTip
+            $0.isEnabled = restartEnabled
+        }
         if refreshPanelValues(values, structure: structure) {
-            panelManualRestart?.isEnabled = restartEnabled
+            if let panelManualRestart { configureRecoveryButton(panelManualRestart) }
+            updatePanelText(panelManualRecoveryDescription, to: recoveryDescription)
             return
         }
 
@@ -6834,13 +7277,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         heading.addArrangedSubview(label("故障与恢复", size: 21, weight: .semibold))
         heading.addArrangedSubview(label("连接恢复和原业务恢复分别记录。", size: 12, color: GuardPalette.secondary))
         let timeline = vertical(0)
-        let restart = GuardActionButton(title: "人工授权重启本机服务…", target: self, action: #selector(manualRestart))
-        restart.toolTip = "先读取固定服务和受影响进程，再逐次确认中断；无需开启自动恢复或常规云端探测。"
-        restart.isEnabled = restartEnabled
+        let restart = GuardActionButton(title: recoveryTitle, target: self, action: #selector(manualRestart))
+        configureRecoveryButton(restart)
         panelManualRestart = restart
         let manualContent = vertical(8)
         manualContent.addArrangedSubview(label("本机恢复选项", size: 13, weight: .semibold))
-        manualContent.addArrangedSubview(label("重启本机服务不保证修复上游问题，必须先核对当前调用和后台影响。", size: 12, color: GuardPalette.secondary))
+        let description = label(recoveryDescription, size: 12, color: GuardPalette.secondary)
+        panelManualRecoveryDescription = description
+        manualContent.addArrangedSubview(description)
         manualContent.addArrangedSubview(restart)
         let manualCard = tintedCard(manualContent)
 
@@ -7475,6 +7919,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         verify(panelRecoveryToggle != nil && panelRecoveryToggle?.toolTip?.contains("不会重试原任务") == true, "Recovery control must explain its local-only action and safeguards")
         panelPage = 2; renderPanel()
         verify(panelManualRestart?.title == "人工授权重启本机服务…" && panelManualRestart?.isEnabled == false, "Fault page must show inert manual restart action in preview")
+        snapshot.service = "未运行"; renderPanel()
+        verify(panelManualRestart?.title == "人工授权启动本机服务…" && panelManualRestart?.isEnabled == false, "Stopped service must show an inert manual start action in preview")
+        let ledgerBeforeStartPreview = recoveryLedger
+        var startRecord = RecoveryAttemptRecord(source: "manual", startedAt: Date(), oldPID: 0, oldStarted: "", affectedCount: 0)
+        startRecord.newPID = 1250; startRecord.service = "changed"; startRecord.execution = "changed"
+        recoveryLedger.begin(startRecord); renderPanel()
+        verify(panelPageFields.contains { $0.stringValue == "未运行 → 新 PID 1250" }, "Manual-start evidence must not display PID zero")
+        recoveryLedger = ledgerBeforeStartPreview
+        snapshot.service = "未知"; renderPanel()
+        verify(panelManualRestart?.isEnabled == false && panelPageFields.contains { $0.stringValue.contains("等待确认服务状态") },
+               "Unknown service state must disable manual recovery and explain why")
+        snapshot.service = "运行中"; renderPanel()
+        verify(panelManualRestart?.title == "人工授权重启本机服务…" && panelManualRestart?.isEnabled == false, "Running service must restore the manual restart action")
         let faultDocument = scroll.documentView
         let savedFailures = watchdog.failures
         watchdog.failures = 2; renderPanel()

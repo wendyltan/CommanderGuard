@@ -70,7 +70,7 @@ flowchart LR
 | **Live status** | Menu bar icon and text show channel status; the panel tracks the message channel, tool execution, and ChatGPT answer state separately |
 | **Optional active probes** | OFF by default; choose a device `ping` every 5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours; all entry points share that interval |
 | **Automatic recovery** | After repeated explicit disconnects, checks tasks, logs, processes, and cooldown before deciding whether to restart the managed Commander service |
-| **One-time restart** | Review interruption impact and authorize one restart of the managed service; recurring settings remain unchanged |
+| **One-time start or restart** | Validates the fixed LaunchAgent when stopped, or shows the impact of a restart when running, then asks for confirmation |
 | **Activity records** | Up to 100 recent local calls, with search, filters, redacted details, and anonymous session attribution when reliable upstream metadata exists |
 | **Cloud usage** | Uses the official usage page in Chrome to display used, included, and remaining calls, progress, and the last successful sync time |
 | **ChatGPT observation** | Reads local logs for some stream, resume, and update-connection events, separating current status from past incidents |
@@ -212,19 +212,23 @@ This shows Desktop Commander cloud tool calls usage, separate from your ChatGPT 
 - Guard can observe some answer-resume, refresh-failure, and update-connection events in local logs, but those logs do not provide a dedicated final event for every timeout shown on screen. Guard may miss the warning you saw and cannot reliably establish that the original answer fully recovered.
 - An update connection reopening establishes only that connection's recovery; a resume-completed event applies to its corresponding recovery path. Guard cannot control or resume the original ChatGPT answer stream, resend messages, restart ChatGPT, or switch networks. See [CHAT-LIVENESS-REVIEW.md](CHAT-LIVENESS-REVIEW.md) (in Chinese).
 
-## Authorize one restart
+## Authorize one start or restart
 
-Choose **“恢复与重启…”** (Recovery and restart) in the compact overview, or **“故障与恢复”** (Incidents and recovery) → **“人工授权重启本机服务…”** (Authorize one local-service restart). Guard inspects the managed service instance, presents affected background processes, local calls, and cloud-check results, then asks for this restart only (a completed tool call does not establish that the background service it launched has stopped).
+Choose **“恢复与重启…”** (Recovery and restart) in the compact overview or **“故障与恢复”** (Incidents and recovery) in the sidebar. While the service is running, **“人工授权重启本机服务…”** (Authorize one local-service restart) shows affected background processes, local calls, and cloud-check results before asking for confirmation. A completed tool call does not establish that the background service it launched has stopped.
+
+When the managed service is stopped, choose **“人工授权启动本机服务…”** (Authorize one local-service start). Guard checks that the plist is a regular file owned by the current user and unwritable by the group or others, then checks the fixed command and the macOS disabled setting. Guard blocks the start if the agent is disabled, its state is unknown, or the five-minute cooldown is active. The confirmation shows the command. A loaded agent uses `kickstart`, and an unloaded agent uses `bootstrap` with the plist’s existing launch-on-load conditions. Guard rechecks before execution and then waits up to 10 seconds to confirm the new managed process.
 
 - **One-time & expiring consent**: Canceling changes nothing; consent expires after 60 seconds and applies only to the displayed service instance and impact. Guard rechecks before execution; a changed scope requires new consent.
 - **No recurring setting changes**: Does not require or enable automatic recovery or recurring active probes. Failed identity/impact checks, concurrent execution, and failed evidence storage cannot be overridden.
-- **Optional cloud verification**: Chosen separately, may consume tool quota, and respects the shared probe interval; waiting is shown as unverified rather than sending back-to-back calls.
-- **Per-layer results**: Distinguishes service restart, channel responsiveness, real tool execution, and business state. Background services may stop; Guard does not relaunch them or replay business calls.
-- **Non-replayable evidence**: Distinguishes automatic, one-time manual, and external restarts; saved evidence never authorizes another restart. A submitted check with an unknown result is never resubmitted; optional verification remains bound to the new service instance across Guard relaunches.
+- **Optional cloud verification** is off by default. If selected, it may consume tool quota and respects the shared probe interval. Results remain unverified while waiting.
+- **Recovery results** show the service start or restart, channel responsiveness, real tool execution, and business state separately. A restart may interrupt background services. Guard does not relaunch them or replay business calls.
+- **Recovery records** distinguish automatic recovery, one-time manual authorization, and external restarts. A saved record cannot authorize another service operation. A submitted check with an unknown result is never resubmitted. Optional verification remains bound to the new service instance across Guard relaunches.
 
 ## When automatic recovery runs
 
 Both **active probes** and **automatic recovery** must be enabled, and the probe ledger must be readable and safely writable. Turning probes OFF preserves the saved recovery permission but pauses new recovery attempts; the panel explains why.
+
+A stopped service requires one-time manual authorization to start.
 
 - **Trigger**: Automatic probes must accumulate **three** explicit “device has no live connection” results before recovery is evaluated (longer intervals delay this; unknown results between them do not clear that evidence, while a confirmed healthy `ping` does). Commander still handles its own heartbeat and reconnection.
 - **Four safety checks** (unattended automatic recovery only; one-time manual consent does not change them):
