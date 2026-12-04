@@ -827,6 +827,7 @@ struct ActivitySummary {
     var gapLastAt: Date?
     var backlogBytes: UInt64 = 0
     var idleProven = false
+    var quietSince: Date?
     var pendingLine = false
     var catchingUp: Bool { backlogBytes > 0 }
     var activeCount: Int { active.values.reduce(0, +) }
@@ -871,6 +872,8 @@ struct ToolHistorySummary {
     var gapReason = ""
     var malformedLines = 0
     var backlogBytes: UInt64 = 0
+    var latestInFileAt: Date?
+    var tailUnconfirmed = false
     var latest: ToolHistoryRecord?
     var recent: [ToolHistoryRecord] = []
 }
@@ -919,7 +922,9 @@ func channelIncidentCategory(for event: TimelineEvent) -> ChannelIncidentCategor
 }
 
 func isCommanderRemoteCallReceipt(_ event: TimelineEvent) -> Bool {
-    event.source == "commander" && event.event.hasPrefix("调用receipt:")
+    event.source == "commander" && event.event.hasPrefix("调用receipt:") &&
+    event.event != "调用receipt: \(CommanderActivity.toolLabel("ping"))" &&
+    event.event != "调用receipt: \(CommanderActivity.toolLabel("list_sessions"))"
 }
 
 func localRestartSuppressed(for incident: ChannelIncidentState, at now: Date) -> Bool {
@@ -1586,9 +1591,38 @@ func callState(_ activity: ActivitySummary) -> String {
 }
 
 func activitySafeForRecovery(_ activity: ActivitySummary) -> Bool {
-    activity.idleProven && !activity.error && !activity.coverageGap && !activity.catchingUp && activity.activeCount == 0 &&
+    activity.idleProven && !activity.error && !activity.coverageGap && !activity.catchingUp && !activity.pendingLine && activity.active.isEmpty &&
     !activity.state.contains("未确认") && !activity.state.contains("状态未知") &&
     !activity.state.contains("日志有间隔") && !activity.state.contains("读取异常") && !activity.state.contains("读取中断")
+}
+
+enum RecoveryIdleEvidence: String, Codable {
+    case completeLog = "complete_log"
+    case quietCrossChecked = "quiet_cross_checked"
+
+    static let quietInterval: TimeInterval = 300
+    var label: String {
+        switch self {
+        case .completeLog: return "完整日志确认空闲"
+        case .quietCrossChecked: return "多源静默确认空闲（无启动标记或日志有缺口；5 分钟静默、结构化历史、云端队列与进程树均已核对）"
+        }
+    }
+
+    // The local sample only selects a candidate. Cloud and process checks are still required.
+    static func localCandidate(_ activity: ActivitySummary, history: ToolHistorySummary, now: Date) -> Self? {
+        if activitySafeForRecovery(activity) { return .completeLog }
+        guard !activity.idleProven || activity.coverageGap,
+              !activity.error, !activity.catchingUp, !activity.pendingLine, activity.active.isEmpty,
+              let quietSince = activity.quietSince, now.timeIntervalSince(quietSince) >= quietInterval,
+              history.sourceAvailable, history.backlogBytes == 0, !history.tailUnconfirmed,
+              history.latestInFileAt.map({ now.timeIntervalSince($0) >= quietInterval }) ?? true else { return nil }
+        return .quietCrossChecked
+    }
+
+    static func confirmed(local: Self?, cloudIdle: Bool?, processTreeSafe: Bool, impact: RestartImpact?) -> Self? {
+        guard cloudIdle == true, processTreeSafe, impact?.groupPeerCount == 0 else { return nil }
+        return local
+    }
 }
 
 let toolExecutionEvidenceTTL: TimeInterval = 120
@@ -1607,7 +1641,7 @@ func recentSuccessfulToolExecution(_ activity: ActivitySummary, now: Date, maxAg
 // A structured tool receipt is evidence of the local Remote MCP channel,
 // even if the older stdout.log activity stream has disappeared. It does not
 // prove a started shell process has finished or that ChatGPT saw its result.
-func recentStructuredToolReceipt(_ history: ToolHistorySummary, now: Date, maxAge: TimeInterval = toolExecutionEvidenceTTL) -> Date? {
+func recentStructuredToolReceipt(_ history: ToolHistorySummary, now: Date, maxAge: TimeInterval = toolExecutionEvidenceTTL, includeSessionLists: Bool = true) -> Date? {
     guard history.sourceAvailable else { return nil }
     let deviceTools: Set<String> = [
         "start_process", "read_process_output", "interact_with_process",
@@ -1616,7 +1650,8 @@ func recentStructuredToolReceipt(_ history: ToolHistorySummary, now: Date, maxAg
         "start_search", "get_more_search_results", "list_sessions"
     ]
     return history.recent.compactMap { record -> Date? in
-        guard deviceTools.contains(record.tool), record.returned, !record.failed,
+        guard deviceTools.contains(record.tool), includeSessionLists || record.tool != "list_sessions",
+              record.returned, !record.failed,
               let duration = record.duration, duration.isFinite,
               duration >= 0, duration <= 120 else { return nil }
         let completed = record.timestamp.addingTimeInterval(duration)
@@ -1646,7 +1681,7 @@ func serviceRestartConfirmed(oldPID: Int32, newPID: Int32?, currentPID: Int32?, 
 
 func recentChannelToolSuccess(_ snapshot: Snapshot, now: Date) -> Date? {
     guard let success = [recentSuccessfulToolExecution(snapshot.activity, now: now),
-                         recentStructuredToolReceipt(snapshot.toolHistory, now: now)]
+                         recentStructuredToolReceipt(snapshot.toolHistory, now: now, includeSessionLists: false)]
         .compactMap({ $0 }).max() else { return nil }
     if let disconnectedAt = snapshot.channelDisconnectedAt, disconnectedAt > success { return nil }
     if snapshot.channelResolvedAt == nil, ["通道异常", "通道不可用", "恢复尚未确认"].contains(snapshot.channelState),
@@ -1686,13 +1721,11 @@ func channelSummary(_ snapshot: Snapshot, now: Date) -> String {
 
 func channelEvidenceDetail(_ snapshot: Snapshot, now: Date) -> String {
     if let success = recentChannelToolSuccess(snapshot, now: now) {
-        let source = recentStructuredToolReceipt(snapshot.toolHistory, now: now).map { $0 == success } == true
+        let source = recentStructuredToolReceipt(snapshot.toolHistory, now: now, includeSessionLists: false).map { $0 == success } == true
             ? "结构化工具历史：远程调用已返回" : "实际工具调用成功"
-        let evidence = "\(source) \(displayEvidenceTime(success, now: now))"
-        return snapshot.channelDetail.contains("自动连接检查暂不可用") ? "\(evidence)；\(MCPChannelProbe.unsupportedMessage)" : evidence
+        return "\(source) \(displayEvidenceTime(success, now: now))"
     }
     if let disconnectedAt = snapshot.channelDisconnectedAt, disconnectedAt > (snapshot.channelResolvedAt ?? .distantPast) { return "最近明确观察到设备断连 \(displayEvidenceTime(disconnectedAt, now: now))" }
-    if snapshot.channelDetail.contains("自动连接检查暂不可用") { return MCPChannelProbe.unsupportedMessage }
     if channelSummary(snapshot, now: now) == "通道待确认" { return "暂时无法确认连接状态，不代表已经断开" }
     return snapshot.channelDetail
 }
@@ -1712,7 +1745,7 @@ func activityOverviewText(_ activity: ActivitySummary) -> String {
     if activity.catchingUp { return "日志追赶中；尚无法确认空闲" }
     if activity.activeCount > 0 { return "处理中：\(activity.activeCount) 项活动" }
     if activity.error || activity.coverageGap || !activity.idleProven { return "尚无法确认空闲" }
-    return "已确认空闲"
+    return RecoveryIdleEvidence.completeLog.label
 }
 
 func chatOverviewTitle(_ summary: ChatMonitorSummary) -> String {
@@ -2045,6 +2078,7 @@ final class ToolHistoryReader {
     private var initialized = false
     private var partial = Data()
     private var discarding = false
+    private var unparsedRecords = false
     private var recent = [ToolHistoryRecord]()
     private var seen = Set<String>()
     private let bootstrapLimit: UInt64 = 512 * 1024
@@ -2055,12 +2089,14 @@ final class ToolHistoryReader {
     init(url: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude-server-commander/tool-history.jsonl")) { self.url = url }
 
     func poll() {
+        summary.sourceAvailable = false
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = (attrs[.size] as? NSNumber)?.uint64Value,
-              let id = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value else {
+              let id = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              FileManager.default.isReadableFile(atPath: url.path) else {
             summary.sourceAvailable = false; summary.state = "结构化历史不可用"; return
         }
-        summary.sourceAvailable = true
         if !initialized {
             bootstrap(size: size, id: id); return
         }
@@ -2071,6 +2107,7 @@ final class ToolHistoryReader {
             bootstrap(size: size, id: id); return
         }
         guard size > offset else {
+            summary.sourceAvailable = true
             summary.backlogBytes = 0
             summary.state = summary.coverageGap ? "结构化历史可读 · 覆盖有缺口" : "结构化历史读取正常"
             publish(); return
@@ -2087,6 +2124,7 @@ final class ToolHistoryReader {
             try? handle.close(); summary.state = "结构化历史读取失败"; return
         }
         try? handle.close(); offset += UInt64(data.count)
+        summary.sourceAvailable = true
         consume(data)
         summary.backlogBytes = size - offset
         summary.state = summary.backlogBytes > 0 ? "结构化历史追赶中" : (summary.coverageGap ? "结构化历史可读 · 覆盖有缺口" : "结构化历史读取正常")
@@ -2094,26 +2132,28 @@ final class ToolHistoryReader {
     }
 
     private func bootstrap(size: UInt64, id: UInt64) {
-        initialized = true; fileID = id; partial.removeAll(keepingCapacity: true); discarding = false
         let start = size > bootstrapLimit ? size - bootstrapLimit : 0
         summary.bootstrapLimited = start > 0
-        guard size > 0 else { offset = 0; summary.state = "结构化历史为空"; publish(); return }
-        guard let handle = try? FileHandle(forReadingFrom: url) else { offset = size; summary.state = "结构化历史读取失败"; return }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { summary.state = "结构化历史读取失败"; return }
         var data = Data()
         do {
             var statBuffer = stat()
             guard fstat(handle.fileDescriptor, &statBuffer) == 0, UInt64(statBuffer.st_ino) == id, UInt64(statBuffer.st_size) >= size else { throw CocoaError(.fileReadUnknown) }
             try handle.seek(toOffset: start)
-            data = try handle.read(upToCount: Int(size - start)) ?? Data()
+            data = size > 0 ? (try handle.read(upToCount: Int(size - start)) ?? Data()) : Data()
+            guard data.count == Int(size - start) else { throw CocoaError(.fileReadUnknown) }
         } catch {
-            try? handle.close(); offset = size; summary.state = "结构化历史读取失败"; return
+            try? handle.close(); summary.state = "结构化历史读取失败"; return
         }
-        try? handle.close(); offset = size
+        try? handle.close()
+        initialized = true; fileID = id; offset = size
+        partial.removeAll(keepingCapacity: true); discarding = false; unparsedRecords = false
+        summary.sourceAvailable = true; summary.latestInFileAt = nil
         if start > 0, let firstNewline = data.firstIndex(of: 10) { data = Data(data[data.index(after: firstNewline)...]) }
-        else if start > 0 { data.removeAll() }
+        else if start > 0 { data.removeAll(); unparsedRecords = true }
         consume(data)
         summary.backlogBytes = 0
-        summary.state = summary.coverageGap ? "结构化历史可读 · 覆盖有缺口" : (summary.bootstrapLimited ? "最近结构化历史已读取" : "结构化历史读取正常")
+        summary.state = size == 0 ? "结构化历史为空" : summary.coverageGap ? "结构化历史可读 · 覆盖有缺口" : (summary.bootstrapLimited ? "最近结构化历史已读取" : "结构化历史读取正常")
         publish()
     }
 
@@ -2124,7 +2164,7 @@ final class ToolHistoryReader {
                 partial.removeAll(keepingCapacity: true); discarding = false
             } else if !discarding {
                 if partial.count < lineLimit { partial.append(byte) }
-                else { discarding = true; summary.coverageGap = true; summary.gapReason = "结构化历史存在超长记录"; summary.malformedLines += 1 }
+                else { discarding = true; unparsedRecords = true; summary.coverageGap = true; summary.gapReason = "结构化历史存在超长记录"; summary.malformedLines += 1 }
             }
         }
     }
@@ -2134,12 +2174,13 @@ final class ToolHistoryReader {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawTime = object["timestamp"] as? String, let timestamp = ISO8601DateFormatter.parse(rawTime),
               let tool = object["toolName"] as? String, tool.range(of: #"^[A-Za-z0-9_-]{1,64}$"#, options: .regularExpression) != nil else {
-            summary.coverageGap = true; summary.gapReason = "结构化历史包含损坏记录"; summary.malformedLines += 1; return
+            unparsedRecords = true; summary.coverageGap = true; summary.gapReason = "结构化历史包含损坏记录"; summary.malformedLines += 1; return
         }
         let duration: TimeInterval?
         if let number = object["duration"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite, number.doubleValue >= 0, number.doubleValue <= 86_400_000 {
             duration = number.doubleValue / 1000
         } else { duration = nil }
+        summary.latestInFileAt = max(summary.latestInFileAt ?? timestamp, timestamp)
         let output = object["output"] as? [String: Any]
         let returned = object.keys.contains("output") && !(object["output"] is NSNull)
         let failed = output?["isError"] as? Bool == true
@@ -2153,6 +2194,7 @@ final class ToolHistoryReader {
     }
 
     private func publish() {
+        summary.tailUnconfirmed = unparsedRecords || !partial.isEmpty || discarding
         summary.recent = recent
         summary.latest = recent.max(by: { $0.timestamp < $1.timestamp })
     }
@@ -2202,16 +2244,23 @@ final class ActivityLogReader {
     init(url: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/RemoteDesktopCommander/stdout.log"), errorURL: URL? = nil) { self.url = url; self.errorURL = errorURL }
 
     func poll(now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let wasUnreadable = summary.error
+        let wasIncomplete = replaying || summary.catchingUp || summary.pendingLine
         defer {
             summary.coverageGap = coverageGap
             summary.gapReason = gapReason
             summary.gapFirstAt = gapFirstAt
             summary.gapLastAt = gapLastAt
             summary.pendingLine = !partial.isEmpty || discarding || !errorPartial.isEmpty || errorDiscarding
+            if wasUnreadable || wasIncomplete || summary.error || replaying || summary.catchingUp || summary.pendingLine ||
+                summary.quietSince.map({ now < $0 }) != false {
+                summary.quietSince = now
+            }
             summary.idleProven = provenEpoch && !replaying && !coverageGap && !summary.error && !summary.catchingUp && !summary.pendingLine
         }
         defer { pollErrors(now: now, uptime: uptime) }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), let size = attrs[.size] as? UInt64 else {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), let size = attrs[.size] as? UInt64,
+              attrs[.type] as? FileAttributeType == .typeRegular, FileManager.default.isReadableFile(atPath: url.path) else {
             if initialized && !FileManager.default.fileExists(atPath: url.path) { markGap("调用日志暂时不存在", now: now) }
             summary.error = true; summary.state = "日志不可读 / 状态未知"; return
         }
@@ -2222,17 +2271,15 @@ final class ActivityLogReader {
             summary.backlogBytes = size; summary.state = "查找当前服务日志中"
             if size == 0 { searchEnd = nil; freshEmptyLog = true; summary.backlogBytes = 0; summary.state = "等待服务启动记录" }
             return
-        } else if id != fileID || size < offset {
+        } else if id != fileID || size < offset || (searchEnd != nil && size < searchSize) {
             markGap(id != fileID ? "调用日志已轮换" : "调用日志已截断", now: now)
-            offset = size; fileID = id; replaying = false; provenEpoch = false
+            offset = 0; fileID = id; searchEnd = nil; replaying = size > 0; provenEpoch = false; freshEmptyLog = false
             partial.removeAll(); discarding = false; discardedTail.removeAll(); discardedCallID = nil; prefixEvent = ""
-            invalidateSteps(); active.removeAll(); seen.removeAll(); recent.removeAll(); recentIDs.removeAll()
+            invalidateSteps(); recent.removeAll(); recentIDs.removeAll()
             lastObserved = nil; lastTool = ""; observedLive = false; uncertain = true; lastOutcome = "调用状态未确认"
-            summary.active = [:]; summary.steps = steps; summary.state = "调用状态未确认"
-            return
+            summary.steps = steps
         }
         if let end = searchEnd {
-            guard size >= searchSize else { markGap("查找期间调用日志已截断", now: now); searchEnd = nil; summary.state = "调用状态未确认"; return }
             let marker = Data("🚀 Starting MCP Device...\n".utf8)
             let start = end > 4 * 1024 * 1024 ? end - 4 * 1024 * 1024 : 0
             let readStart = start > 0 ? start - 1 : 0
@@ -2263,13 +2310,12 @@ final class ActivityLogReader {
                 offset = markerOffset
                 searchEnd = nil; replaying = true; summary.backlogBytes = size - offset
             } else if start == 0 {
-                searchEnd = nil; offset = size; summary.backlogBytes = 0
-                summary.state = "当前日志缺少服务启动记录"; return
+                searchEnd = nil; offset = 0; replaying = true
             } else {
                 searchEnd = start; summary.backlogBytes = size; summary.state = "查找当前服务日志中"; return
             }
         }
-        if size == offset && !summary.error {
+        if size == offset && !summary.error && !replaying {
             summary.backlogBytes = 0; summary.state = activityState(); return
         }
         guard let handle = try? FileHandle(forReadingFrom: url) else { summary.error = true; summary.state = "日志读取异常 / 状态未知"; return }
@@ -2306,6 +2352,7 @@ final class ActivityLogReader {
 
     private func markGap(_ reason: String, now: Date) {
         if !coverageGap { gapFirstAt = now }
+        summary.quietSince = now
         coverageGap = true; gapReason = reason; gapLastAt = now
     }
 
@@ -2418,16 +2465,18 @@ final class ActivityLogReader {
             let key = text.hasPrefix("🚀") ? "service-start" : "service-stop"
             guard key != prefixEvent else { return }; prefixEvent = key
             if live {
-                if replaying {
+                summary.quietSince = now
+                if replaying && !coverageGap {
                     // The retained start marker begins a new service epoch before it can accept calls.
                     provenEpoch = key == "service-start"; uncertain = !provenEpoch
+                    if provenEpoch { active.removeAll(); seen.removeAll() }
                 } else if key == "service-start" && freshEmptyLog && !coverageGap {
                     provenEpoch = true; uncertain = false; freshEmptyLog = false
                 } else {
                     markGap(key == "service-start" ? "服务启动时旧调用状态未确认" : "服务停止时调用状态未确认", now: now)
                     provenEpoch = false; uncertain = true
                 }
-                active.removeAll(); seen.removeAll(); observedLive = false; lastOutcome = "调用状态未确认"; lastObserved = nil; summary.active.removeAll(); summary.state = "调用状态未确认"
+                observedLive = false; lastOutcome = "调用状态未确认"; lastObserved = nil; summary.active = active; summary.state = "调用状态未确认"
             }
             if live { invalidateSteps(); summary.steps = steps }
             return
@@ -2476,6 +2525,7 @@ final class ActivityLogReader {
                 }
                 return
             }
+            if live { summary.quietSince = now }
             lastTool = detail
             summary.tool = detail
             seen.insert(id)
@@ -2487,6 +2537,7 @@ final class ActivityLogReader {
             if live { steps.insert(ActivityStep(id: id, tool: tool, detail: detail, startedAt: now, startedUptime: uptime, uncertain: replaying, historical: replaying), at: 0); steps = Array(steps.prefix(100)); summary.steps = steps }
         } else {
             if live {
+                summary.quietSince = now
                 if active[tool, default: 0] == 0 { markGap("调用结束缺少对应的开始记录", now: now) }
                 observedLive = true; lastOutcome = result == "completed" ? "本机已返回（云端结果未知）" : "本机异常（云端结果未知）"; summary.returnedStepID = nil; lastObserved = now; summary.observedUptime = uptime
                 let candidates = steps.indices.filter { steps[$0].tool == tool && !steps[$0].finished && steps[$0].duration == nil }
@@ -2831,20 +2882,20 @@ struct ChannelWatchdogState {
     var recovering = false
 
     func isDue(now: Date, intervalSeconds: Int = ActiveProbeBudget.defaultIntervalSeconds) -> Bool { now.timeIntervalSince(startedAt) >= 90 && now.timeIntervalSince(lastProbe) >= TimeInterval(intervalSeconds) && !recovering }
-    mutating func observed(_ result: ChannelProbeResult, now: Date) {
+    mutating func observed(_ result: ChannelProbeResult, now: Date, method: ChannelProbeMethod = .ping) {
         switch result {
         case .healthy:
-            failures = 0; status = "通道畅通"; detail = "MCP ping 已往返"
+            failures = 0; status = "通道畅通"; detail = "\(method.displayName) 已确认通道回应"
         case .noLiveConnection:
             failures += 1; status = failures >= 3 ? "通道不可用" : "通道异常"; detail = "累计明确断链 \(failures)/3"
         case .unknown(let reason):
             status = "通道状态未知"; detail = reason
         }
     }
-    mutating func observedManual(_ result: ChannelProbeResult, now: Date) {
+    mutating func observedManual(_ result: ChannelProbeResult, now: Date, method: ChannelProbeMethod = .ping) {
         if case .noLiveConnection = result {
             failures = 0; status = "通道异常"; detail = "手动检查：设备连接不可用"
-        } else { observed(result, now: now) }
+        } else { observed(result, now: now, method: method) }
     }
 }
 
@@ -2863,6 +2914,7 @@ struct RecoveryAttemptRecord: Codable {
     var tool = "unknown"
     var verificationStage: String?
     var business = "unknown"
+    var idleEvidence: RecoveryIdleEvidence?
 
     var valid: Bool {
         ["automatic", "manual", "external"].contains(source) && oldPID > 0 && affectedCount >= 0 && affectedCount <= 10000 &&
@@ -3144,14 +3196,32 @@ private func makeMCPProbeSession(delegate: URLSessionDelegate) -> URLSession {
     return URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
 }
 
-/// Makes one bounded, read-only MCP ping. Credentials are loaded for each request and never surfaced.
+enum ChannelProbeMethod: String {
+    case ping
+    case listSessions = "list_sessions"
+
+    var displayName: String { self == .ping ? "ping" : "只读 list_sessions" }
+    var responseLimit: Int { self == .ping ? 16 * 1024 : MCPToolExecutionProbe.maxResponseBytes }
+    var manualTitle: String { "手动 \(displayName)（1次）" }
+    static let fallbackDetail = "ping 不支持 · 事件驱动的只读 list_sessions · 遵守主动探测开关与间隔"
+
+    func permitsAutomaticCheck(snapshot: Snapshot, incident: ChannelIncidentState,
+                               budget: ActiveProbeBudget.Status, now: Date) -> Bool {
+        guard budget.blockReason == nil else { return false }
+        guard self == .listSessions else { return true }
+        guard !localRestartSuppressed(for: incident, at: now),
+              recentChannelToolSuccess(snapshot, now: now) == nil else { return false }
+        return incident.activeCategory != nil || snapshot.cloud != "服务器登记在线"
+    }
+}
+
+/// Makes one bounded MCP channel check. Response bodies are discarded after classification.
 final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
     private static let endpoint = URL(string: "https://mcp.desktopcommander.app/mcp")!
-    private static let maxResponseBytes = 16 * 1024
     private static let unsupportedLock = NSLock()
     private static var unsupportedValue = false
-    static let unsupportedMessage = "自动连接检查暂不可用"
-    private static let unsupportedDiagnostic = "自动连接检查暂不可用（云端未提供 ping）"
+    private static let unsupportedDiagnostic = "云端未提供 ping；后续改用只读 list_sessions"
+    let method: ChannelProbeMethod
     private var session: URLSession!
     private var completion: ((ChannelProbeResult) -> Void)?
     private var body = Data()
@@ -3164,6 +3234,10 @@ final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         unsupportedLock.lock(); defer { unsupportedLock.unlock() }
         return unsupportedValue
     }
+    static var currentMethod: ChannelProbeMethod { unsupportedInSession ? .listSessions : .ping }
+
+    init(method: ChannelProbeMethod = MCPChannelProbe.currentMethod) { self.method = method; super.init() }
+
     static func recordUnsupportedResult(_ result: ChannelProbeResult) {
         guard case .unknown(let message) = result, message == unsupportedDiagnostic else { return }
         unsupportedLock.lock(); unsupportedValue = true; unsupportedLock.unlock()
@@ -3171,7 +3245,8 @@ final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDel
 
     func run(budget: ActiveProbeBudget = .shared, allowWhenDisabled: Bool = false, _ done: @escaping (ChannelProbeResult) -> Void) {
         completion = done; submitted = false
-        if Self.unsupportedInSession { finish(.unknown(Self.unsupportedMessage)); return }
+        if method == .ping && Self.unsupportedInSession { finish(.unknown(Self.unsupportedDiagnostic)); return }
+        let allowWhenDisabled = allowWhenDisabled && method == .ping
         if let reason = allowWhenDisabled ? budget.status().manualVerificationBlockReason : budget.status().blockReason { finish(.unknown(reason)); return }
         let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".desktop-commander-device/device.json")
         guard let data = try? Data(contentsOf: file), let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -3182,7 +3257,7 @@ final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         deviceID = id
         var request = URLRequest(url: Self.endpoint, timeoutInterval: 8)
         request.httpMethod = "POST"
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": requestID, "method": "tools/call", "params": ["name": "ping", "arguments": ["deviceId": id]]])
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": requestID, "method": "tools/call", "params": ["name": method.rawValue, "arguments": ["deviceId": id]]])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("2024-11-05", forHTTPHeaderField: "MCP-Protocol-Version")
@@ -3197,63 +3272,89 @@ final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDel
             completionHandler(.cancel); finish(.unknown("MCP 服务响应未知")); return
         }
         http = response
-        if let length = response.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init), length > Self.maxResponseBytes {
+        if let length = response.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init), length > method.responseLimit {
             completionHandler(.cancel); finish(.unknown("MCP 响应超过大小限制")); return
         }
         guard response.statusCode == 200 else { completionHandler(.cancel); finish(.unknown("MCP 服务不可用（HTTP \(response.statusCode)）")); return }
         completionHandler(.allow)
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard body.count + data.count <= Self.maxResponseBytes else { dataTask.cancel(); finish(.unknown("MCP 响应超过大小限制")); return }
+        guard body.count + data.count <= method.responseLimit else { dataTask.cancel(); finish(.unknown("MCP 响应超过大小限制")); return }
         body.append(data)
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard error == nil, http?.statusCode == 200 else { finish(.unknown("MCP 网络请求未完成")); return }
-        let result = Self.classify(body, id: requestID, deviceID: deviceID)
+        let result = Self.responseResult(body, id: requestID, deviceID: deviceID, method: method,
+                                         error: error, statusCode: http?.statusCode)
         Self.recordUnsupportedResult(result)
         finish(result)
     }
 
     private func finish(_ result: ChannelProbeResult) {
         guard let done = completion else { return }
-        completion = nil; session?.invalidateAndCancel(); done(result)
+        completion = nil; body.removeAll(); session?.invalidateAndCancel(); done(result)
     }
 
-    static func classify(_ data: Data, id: String, deviceID: String) -> ChannelProbeResult {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], root["jsonrpc"] as? String == "2.0", root["id"] as? String == id else {
+    static func responseResult(_ data: Data, id: String, deviceID: String, method: ChannelProbeMethod,
+                               error: Error?, statusCode: Int?) -> ChannelProbeResult {
+        guard error == nil, statusCode == 200 else { return .unknown("MCP 网络请求未完成") }
+        return classify(data, id: id, deviceID: deviceID, method: method)
+    }
+
+    static func classify(_ data: Data, id: String, deviceID: String, method: ChannelProbeMethod = .ping) -> ChannelProbeResult {
+        guard data.count <= method.responseLimit else { return .unknown("MCP 响应超过大小限制") }
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              root["jsonrpc"] as? String == "2.0", root["id"] as? String == id else {
             return .unknown("MCP 响应格式或请求编号不匹配")
         }
-        let legacyAttribution = #"^This Desktop Commander device has no live connection and cannot receive commands right now\. Restart the terminal running it, then try again\. \[device: [^\n\[\]]{1,128} \("# + NSRegularExpression.escapedPattern(for: deviceID) + #"\)\]$"#
-        if let error = root["error"] as? [String: Any] {
-            let code = (error["data"] as? [String: Any])?["error_code"] as? String ?? error["error_code"] as? String
-            let message = error["message"] as? String ?? ""
-            return (code == nil || code == "INVALID_ARGUMENT") && message.range(of: legacyAttribution, options: .regularExpression) != nil
-                ? .noLiveConnection : .unknown("MCP 服务返回错误")
+        if let rawError = root["error"] {
+            guard root["result"] == nil, let error = rawError as? [String: Any],
+                  error["code"] is Int, let message = error["message"] as? String else { return .unknown("MCP 错误响应格式异常") }
+            let code = (error["data"] as? [String: Any])?["error_code"] ?? error["error_code"]
+            return classifyError(message, code: code, deviceID: deviceID, method: method)
         }
         guard let result = root["result"] as? [String: Any], let content = result["content"] as? [[String: Any]] else {
             return .unknown("MCP 响应内容未知")
         }
         let texts = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
         guard texts.count == content.count, let first = texts.first else { return .unknown("MCP 响应内容未知") }
-        let structured = result["structuredContent"] as? [String: Any]
-        let isError = result["isError"] as? Bool == true
-        let structuredCode = structured?["error_code"] as? String
-        if isError, texts.count == 1, first.range(of: legacyAttribution, options: .regularExpression) != nil, structuredCode == nil || structuredCode == "INVALID_ARGUMENT" {
-            return .noLiveConnection
+        if let flag = result["isError"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() {
+            if flag.boolValue {
+                guard texts.count == 1 else { return .unknown("MCP 服务返回工具错误") }
+                let code = (result["structuredContent"] as? [String: Any])?["error_code"]
+                return classifyError(first, code: code, deviceID: deviceID, method: method)
+            }
+        } else if result["isError"] != nil { return .unknown("MCP 工具响应格式异常") }
+        guard texts.count >= 2, deviceAttribution(texts[texts.count - 1], matches: deviceID),
+              texts.dropLast().allSatisfy({ !$0.hasPrefix("[executed on device:") && !$0.hasPrefix("\n[executed on device:") }) else {
+            return .unknown("MCP 响应缺少有效设备归属")
         }
-        if isError, texts.count == 1, structuredCode == "INVALID_ARGUMENT", Self.registeredDevicesOffline(first, deviceID: deviceID) {
-            return .noLiveConnection
-        }
-        if isError, texts.count == 1, first.range(of: #"\bTool ping not found\b"#, options: .regularExpression) != nil {
-            return .unknown(unsupportedDiagnostic)
-        }
-        guard !isError else { return .unknown("MCP 服务返回工具错误") }
-        guard texts.count == 2, first.range(of: #"^pong \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$"#, options: .regularExpression) != nil,
-              ISO8601DateFormatter.parse(String(first.dropFirst(5))) != nil,
-              texts[1].hasPrefix("\n[executed on device: "), texts[1].hasSuffix(" (\(deviceID))]") else {
-            return .unknown("MCP 未返回有效 ping 时间戳")
+        if method == .ping {
+            guard texts.count == 2, first.hasPrefix("pong "), first.range(of: #"^pong \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\z"#, options: .regularExpression) != nil,
+                  ISO8601DateFormatter.parse(String(first.dropFirst(5))) != nil else {
+                return .unknown("MCP 未返回有效 ping 时间戳")
+            }
         }
         return .healthy
+    }
+
+    private static func classifyError(_ message: String, code: Any?, deviceID: String, method: ChannelProbeMethod) -> ChannelProbeResult {
+        if isExplicitlyOffline(message, code: code, deviceID: deviceID) { return .noLiveConnection }
+        if method == .ping, message.range(of: #"^(?:Error: )?Tool ping not found\.?\z"#, options: .regularExpression) != nil {
+            return .unknown(unsupportedDiagnostic)
+        }
+        return .unknown("MCP 服务返回工具或协议错误")
+    }
+
+    private static func isExplicitlyOffline(_ message: String, code: Any?, deviceID: String) -> Bool {
+        let invalidArgument = code as? String == "INVALID_ARGUMENT"
+        let legacyAttribution = #"^This Desktop Commander device has no live connection and cannot receive commands right now\. Restart the terminal running it, then try again\. \[device: [^\n\[\]]{1,128} \("# + NSRegularExpression.escapedPattern(for: deviceID) + #"\)\]\z"#
+        return ((code == nil || invalidArgument) && message.range(of: legacyAttribution, options: .regularExpression) != nil)
+            || (invalidArgument && registeredDevicesOffline(message, deviceID: deviceID))
+    }
+
+    private static func deviceAttribution(_ text: String, matches deviceID: String) -> Bool {
+        let pattern = #"^\n?\[executed on device: [^\n\[\]]{1,128} \("# + NSRegularExpression.escapedPattern(for: deviceID) + #"\)\]\z"#
+        return text.range(of: pattern, options: .regularExpression) != nil
     }
 
     private static func registeredDevicesOffline(_ text: String, deviceID: String) -> Bool {
@@ -3607,9 +3708,7 @@ private func selfTestSessionAttributionReader(dir: URL, now: Date) {
 }
 
 private func selfTestActiveProbeBudget(dir: URL, now: Date) {
-    let physicalPath = dir.path.hasPrefix("/var/") ? "/private" + dir.path : dir.path
-    let physicalDir = URL(fileURLWithPath: physicalPath, isDirectory: true)
-    let directory = physicalDir.appendingPathComponent("active-budget")
+    let directory = dir.appendingPathComponent("active-budget")
     let budget = ActiveProbeBudget(directory: directory)
     var submitted = 0
     let expectedSubmissions = ActiveProbeBudget.intervalOptions.count * 2
@@ -3663,17 +3762,17 @@ private func selfTestActiveProbeBudget(dir: URL, now: Date) {
     try! FileManager.default.removeItem(at: ledger)
     try! FileManager.default.createSymbolicLink(atPath: ledger.path, withDestinationPath: dir.appendingPathComponent("missing").path)
     precondition(budget.status(now: expiry).error != nil && budget.submit(now: expiry, { submitted += 1 }) != nil)
-    let linkedDirectory = physicalDir.appendingPathComponent("linked-budget")
+    let linkedDirectory = dir.appendingPathComponent("linked-budget")
     try! FileManager.default.createSymbolicLink(at: linkedDirectory, withDestinationURL: directory)
     precondition(ActiveProbeBudget(directory: linkedDirectory).status(now: expiry).error != nil)
-    let failingDirectory = physicalDir.appendingPathComponent("cannot-persist")
+    let failingDirectory = dir.appendingPathComponent("cannot-persist")
     let failing = ActiveProbeBudget(directory: failingDirectory)
     precondition(failing.setEnabled(true, now: now))
     precondition(chmod(failingDirectory.path, 0o500) == 0)
     precondition(failing.submit(now: now, { submitted += 1 }) != nil && submitted == expectedSubmissions)
     precondition(failing.status(now: now).lastSubmittedAt == nil, "Failed persistence must not reserve or send")
     precondition(chmod(failingDirectory.path, 0o700) == 0)
-    let concurrentDirectory = physicalDir.appendingPathComponent("concurrent-budget")
+    let concurrentDirectory = dir.appendingPathComponent("concurrent-budget")
     precondition(ActiveProbeBudget(directory: concurrentDirectory).setEnabled(true, now: now))
     let countLock = NSLock()
     var concurrentSubmissions = 0
@@ -3684,7 +3783,7 @@ private func selfTestActiveProbeBudget(dir: URL, now: Date) {
     }
     precondition(concurrentSubmissions == 1 && ActiveProbeBudget(directory: concurrentDirectory).status(now: now).lastSubmittedAt == now)
     // Actual entry points reject timing before credential reads; this ledger is isolated.
-    let waiting = ActiveProbeBudget(directory: physicalDir.appendingPathComponent("waiting-budget"))
+    let waiting = ActiveProbeBudget(directory: dir.appendingPathComponent("waiting-budget"))
     let liveNow = Date()
     precondition(waiting.setEnabled(true, now: liveNow) && waiting.submit(now: liveNow, {}) == nil)
     let waitingPing = MCPChannelProbe(), waitingTool = MCPToolExecutionProbe()
@@ -3692,13 +3791,99 @@ private func selfTestActiveProbeBudget(dir: URL, now: Date) {
     waitingPing.run(budget: waiting) { if case .unknown(let reason) = $0 { pingTimingDenied = reason.contains("探测间隔未到") } }
     waitingTool.run(budget: waiting) { if case .unknown(let reason) = $0 { toolTimingDenied = reason.contains("探测间隔未到") } }
     precondition(pingTimingDenied && toolTimingDenied && !waitingPing.submitted && !waitingTool.submitted)
-    let manualBudget = ActiveProbeBudget(directory: physicalDir.appendingPathComponent("manual-budget"))
+    let manualBudget = ActiveProbeBudget(directory: dir.appendingPathComponent("manual-budget"))
     precondition(!manualBudget.status(now: now).enabled)
     precondition(manualBudget.submit(now: now, allowWhenDisabled: true, { submitted += 1 }) == nil)
     precondition(manualBudget.submit(now: now.addingTimeInterval(3599), allowWhenDisabled: true, { submitted += 1 }) != nil)
     precondition(manualBudget.submit(now: now.addingTimeInterval(3600), allowWhenDisabled: true, { submitted += 1 }) == nil)
     precondition(!manualBudget.status(now: now.addingTimeInterval(3600)).enabled, "One-shot authorization must not persistently enable probing")
 
+}
+
+private func selfTestQuietRecovery(dir: URL, now: Date) {
+    let stdout = dir.appendingPathComponent("quiet-stdout.log")
+    let historyFile = dir.appendingPathComponent("quiet-tool-history.jsonl")
+    try! Data("ordinary log line\n".utf8).write(to: stdout)
+    try! Data().write(to: historyFile)
+    let reader = ActivityLogReader(url: stdout)
+    let history = ToolHistoryReader(url: historyFile)
+    history.poll()
+    precondition(history.summary.sourceAvailable && history.summary.latestInFileAt == nil)
+    func local(at elapsed: TimeInterval) -> RecoveryIdleEvidence? {
+        RecoveryIdleEvidence.localCandidate(reader.summary, history: history.summary, now: now.addingTimeInterval(elapsed))
+    }
+    func append(_ line: String, to url: URL) {
+        let handle = try! FileHandle(forWritingTo: url)
+        try! handle.seekToEnd(); try! handle.write(contentsOf: Data(line.utf8)); try! handle.close()
+    }
+    reader.poll(now: now); reader.poll(now: now)
+    precondition(!reader.summary.idleProven && !reader.summary.coverageGap && reader.summary.quietSince == now)
+    reader.poll(now: now.addingTimeInterval(299))
+    precondition(local(at: 299) == nil)
+    reader.poll(now: now.addingTimeInterval(300))
+    precondition(local(at: 300) == .quietCrossChecked)
+
+    let clean = RestartImpact(servicePID: 101, started: "Example", affectedCount: 2, descendantCount: 1,
+                              groupPeerCount: 0, labels: "node", fingerprint: "clean")
+    let peer = RestartImpact(servicePID: 101, started: "Example", affectedCount: 3, descendantCount: 1,
+                             groupPeerCount: 1, labels: "node", fingerprint: "peer")
+    let candidate = local(at: 300)
+    precondition(RecoveryIdleEvidence.confirmed(local: candidate, cloudIdle: nil, processTreeSafe: true, impact: clean) == nil)
+    precondition(RecoveryIdleEvidence.confirmed(local: candidate, cloudIdle: false, processTreeSafe: true, impact: clean) == nil)
+    precondition(RecoveryIdleEvidence.confirmed(local: candidate, cloudIdle: true, processTreeSafe: false, impact: clean) == nil)
+    precondition(RecoveryIdleEvidence.confirmed(local: candidate, cloudIdle: true, processTreeSafe: true, impact: nil) == nil)
+    precondition(RecoveryIdleEvidence.confirmed(local: candidate, cloudIdle: true, processTreeSafe: true, impact: peer) == nil)
+    let confirmed = RecoveryIdleEvidence.confirmed(local: candidate, cloudIdle: true, processTreeSafe: true, impact: clean)
+    precondition(confirmed?.label.contains("多源静默确认空闲") == true && confirmed?.label.contains("云端队列与进程树均已核对") == true)
+    precondition(!reader.summary.idleProven && activityOverviewText(reader.summary) == "尚无法确认空闲",
+                 "A past cross-check must not turn incomplete activity logs into full coverage")
+    let strict = ActivitySummary(state: "未观察到新调用", idleProven: true)
+    precondition(RecoveryIdleEvidence.localCandidate(strict, history: ToolHistorySummary(), now: now) == .completeLog)
+
+    let recent = ISO8601DateFormatter.flex.string(from: now.addingTimeInterval(1))
+    let historyLine = "{\"timestamp\":\"\(recent)\",\"toolName\":\"read_file\"}"
+    append(historyLine, to: historyFile)
+    history.poll()
+    precondition(history.summary.tailUnconfirmed && local(at: 300) == nil)
+    append("\n", to: historyFile)
+    history.poll()
+    precondition(!history.summary.tailUnconfirmed && local(at: 300) == nil && local(at: 301) == .quietCrossChecked)
+    let savedHistory = dir.appendingPathComponent("saved-quiet-history.jsonl")
+    try! FileManager.default.moveItem(at: historyFile, to: savedHistory)
+    history.poll()
+    precondition(!history.summary.sourceAvailable && local(at: 301) == nil)
+    try! Data().write(to: historyFile)
+    history.poll()
+    precondition(local(at: 301) == .quietCrossChecked)
+
+    try! Data().write(to: stdout)
+    reader.poll(now: now.addingTimeInterval(400))
+    precondition(reader.summary.coverageGap && reader.summary.quietSince == now.addingTimeInterval(400))
+    reader.poll(now: now.addingTimeInterval(699))
+    precondition(local(at: 699) == nil)
+    reader.poll(now: now.addingTimeInterval(700))
+    precondition(local(at: 700) == .quietCrossChecked && !reader.summary.idleProven)
+
+    append("unfinished line", to: stdout)
+    reader.poll(now: now.addingTimeInterval(701))
+    precondition(reader.summary.pendingLine && local(at: 1001) == nil)
+    append("\n" + String(repeating: "ordinary line\n", count: 6000), to: stdout)
+    reader.poll(now: now.addingTimeInterval(1002))
+    precondition(reader.summary.catchingUp && local(at: 1302) == nil)
+    reader.poll(now: now.addingTimeInterval(1003))
+    precondition(!reader.summary.catchingUp && local(at: 1302) == nil && local(at: 1303) == .quietCrossChecked)
+
+    append("🔧 Received tool call 00000000-0000-4000-8000-000000000001: read_file {}\n", to: stdout)
+    reader.poll(now: now.addingTimeInterval(1304))
+    precondition(reader.summary.activeCount == 1 && local(at: 1604) == nil)
+    let rotated = dir.appendingPathComponent("quiet-stdout.old.log")
+    try! FileManager.default.moveItem(at: stdout, to: rotated)
+    try! Data().write(to: stdout)
+    reader.poll(now: now.addingTimeInterval(1605))
+    precondition(reader.summary.activeCount == 1 && local(at: 1905) == nil, "Rotation cannot erase an observed in-flight call")
+    append("✅ Tool call read_file completed: result\n", to: stdout)
+    reader.poll(now: now.addingTimeInterval(1906))
+    precondition(reader.summary.active.isEmpty && local(at: 2205) == nil && local(at: 2206) == .quietCrossChecked)
 }
 
 func selfTest() {
@@ -3774,8 +3959,8 @@ func selfTest() {
     precondition(!MCPChannelProbe.unsupportedInSession)
     let unsupportedPing: [String: Any] = ["jsonrpc": "2.0", "id": "request", "result": ["isError": true, "content": [["type": "text", "text": "Error: Tool ping not found."]]]]
     if case .unknown(let reason) = MCPChannelProbe.classify(try! JSONSerialization.data(withJSONObject: unsupportedPing), id: "request", deviceID: device) {
-        precondition(reason.contains(MCPChannelProbe.unsupportedMessage))
-    } else { preconditionFailure("Fixed unsupported ping phrase must remain unknown and unavailable") }
+        precondition(reason.contains("只读 list_sessions"))
+    } else { preconditionFailure("Unsupported ping must be unknown and advertise the fallback") }
     precondition(classifyProbe(unsupportedPing, id: "other") == 2, "A mismatched JSON-RPC id must not classify as unsupported")
     var fileNotFound = unsupportedPing
     fileNotFound["result"] = ["isError": true, "content": [["type": "text", "text": "Error: File ping not found."]]]
@@ -3879,7 +4064,7 @@ func selfTest() {
     precondition(displayEvidenceTime(now.addingTimeInterval(-90), now: now).contains("分钟前"))
     precondition(!displayEvidenceTime(now.addingTimeInterval(60), now: now).contains("前"))
     precondition(activityOverviewText(ActivitySummary(state: "未观察到新调用")) == "尚无法确认空闲")
-    precondition(activityOverviewText(ActivitySummary(state: "未观察到新调用", idleProven: true)) == "已确认空闲")
+    precondition(activityOverviewText(ActivitySummary(state: "未观察到新调用", idleProven: true)) == RecoveryIdleEvidence.completeLog.label)
     let chatOverview = ChatMonitorSummary(answer: "当前未见异常", connection: "更新连接已建立", history: nil)
     precondition(chatOverviewTitle(chatOverview) == "后续连接已恢复" && chatOverviewDetail(chatOverview).contains("原回答是否完整：无法确认"))
     precondition(chatOverviewTitle(ChatMonitorSummary(answer: "回答异常（恢复未确认）", connection: "更新连接已建立", history: nil)) == "回答异常")
@@ -4089,10 +4274,14 @@ func selfTest() {
     precondition(ToolHistoryRecord(fingerprint: "", timestamp: now, tool: "a" + String(repeating: "b", count: 64), duration: nil, returned: true, failed: false).label == "未知工具")
     precondition(ToolHistoryRecord(fingerprint: "", timestamp: now, tool: "sk-ABCDEFGHIJKLMNOPQRSTUV123456", duration: nil, returned: true, failed: false).label == "未知工具")
     selfTestSessionAttributionParser()
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let tempPath = FileManager.default.temporaryDirectory.path
+    // Probe ledgers reject symlinks in ancestor paths, including macOS /var.
+    let physicalPath = tempPath.hasPrefix("/var/") ? "/private" + tempPath : tempPath
+    let dir = URL(fileURLWithPath: physicalPath, isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     selfTestActiveProbeBudget(dir: dir, now: now)
+    selfTestQuietRecovery(dir: dir, now: now)
     let ledgerFile = dir.appendingPathComponent("recovery.json")
     let recordFile = dir.appendingPathComponent("recovery-record.json")
     var recordLedger = ChannelRecoveryLedger()
@@ -4345,20 +4534,20 @@ func selfTest() {
     for _ in 0..<6 where reader.summary.catchingUp { reader.poll() }
     precondition(reader.summary.active["read_file"] == 1 && !reader.summary.catchingUp && !reader.summary.coverageGap)
     append("🚀 Starting MCP Device...\n🔧 Received tool call 523e4567-e89b-12d3-a456-426614174000: read_file {live}\n")
-    reader.poll(); precondition(reader.summary.active["read_file"] == 1)
+    reader.poll(); precondition(reader.summary.active["read_file"] == 2)
     append("🛑 Shutting down device...\n")
-    reader.poll(); precondition(reader.summary.active.isEmpty && reader.summary.state.contains("未确认"))
-    // Truncation clears inferred activity and never calls an old start live.
-    try! Data("✅ Tool call read_file completed: old\n".utf8).write(to: log)
+    reader.poll(); precondition(reader.summary.active["read_file"] == 2 && reader.summary.state.contains("未确认"))
+    // The new log must still account for known in-flight calls.
+    try! Data("✅ Tool call read_file completed: first\n✅ Tool call read_file completed: second\n".utf8).write(to: log)
     reader.poll(); precondition(reader.summary.active.isEmpty && reader.summary.state == "调用状态未确认")
     append("🔧 Received tool call 723e4567-e89b-12d3-a456-426614174000: list_directory {}\n✅ Tool call list_directory completed: result\n")
     reader.poll(); precondition(reader.summary.active.isEmpty && reader.summary.coverageGap && !activitySafeForRecovery(reader.summary))
     let oldLog = dir.appendingPathComponent("old.log")
     try! FileManager.default.moveItem(at: log, to: oldLog)
     FileManager.default.createFile(atPath: log.path, contents: Data("🔧 Received tool call 423e4567-e89b-12d3-a456-426614174000: read_file {old start}\n".utf8))
-    reader.poll(); precondition(reader.summary.active.isEmpty && reader.summary.state == "调用状态未确认")
+    reader.poll(); precondition(reader.summary.active["read_file"] == 1 && reader.summary.state == "调用状态未确认")
     let bootstrap = ActivityLogReader(url: log); bootstrap.poll()
-    bootstrap.poll(); precondition(bootstrap.summary.active.isEmpty && !bootstrap.summary.idleProven)
+    bootstrap.poll(); precondition(bootstrap.summary.active["read_file"] == 1 && !bootstrap.summary.idleProven)
     precondition(!reader.confirmedProcessRestart(oldPID: 1, newPID: 1, oldProcessExited: true))
     precondition(!isConfirmedExternalProcessRestart(oldPID: 1, newPID: 2, oldProcessExited: false) && reader.summary.coverageGap, "A live old process must keep the coverage gap")
     let externalRestartConfirmed = isConfirmedExternalProcessRestart(oldPID: 1, newPID: 2, oldProcessExited: true)
@@ -4636,13 +4825,81 @@ func selfTest() {
     precondition(missingCoverage.title.contains("覆盖") && missingCoverage.startedAt == nil, "An unrelated call timestamp cannot become a diagnostic gap start")
     precondition(IncidentDiagnosis.make(timeline: oldTimeline, activity: safeIdle, now: now).title.contains("较早"), "A successful probe must not clear an answer issue")
     let unsupportedData = try! JSONSerialization.data(withJSONObject: unsupportedPing)
-    let unsupportedResult = MCPChannelProbe.classify(unsupportedData, id: "request", deviceID: device)
-    MCPChannelProbe.recordUnsupportedResult(unsupportedResult)
-    let suppressed = MCPChannelProbe()
-    let suppressedBudget = ActiveProbeBudget(directory: dir.appendingPathComponent("unsupported-probe-budget"))
-    var suppressionReason: String?
-    suppressed.run(budget: suppressedBudget, allowWhenDisabled: true) { if case .unknown(let reason) = $0 { suppressionReason = reason } }
-    precondition(suppressionReason == MCPChannelProbe.unsupportedMessage && !suppressed.submitted && suppressedBudget.status(now: now).lastSubmittedAt == nil, "Known unsupported ping must be suppressed without reserving a probe slot")
+    MCPChannelProbe.recordUnsupportedResult(MCPChannelProbe.classify(unsupportedData, id: "request", deviceID: device))
+    let fallback = MCPChannelProbe()
+    precondition(MCPChannelProbe.unsupportedInSession && fallback.method == .listSessions)
+    let fallbackBudget = ActiveProbeBudget(directory: dir.appendingPathComponent("fallback-probe-budget"))
+    var fallbackBlocked = false
+    fallback.run(budget: fallbackBudget, allowWhenDisabled: true) {
+        if case .unknown(let reason) = $0 { fallbackBlocked = reason == "云端主动探测已关闭" }
+    }
+    precondition(fallbackBlocked && !fallback.submitted && fallbackBudget.status().lastSubmittedAt == nil,
+                 "The read-only fallback must honor opt-in before reading credentials")
+
+    let legacyError = ["jsonrpc": "2.0", "id": "request", "error": ["code": -32602, "message": noLive]] as [String: Any]
+    let ordinaryError = offlineResult("Error: cannot list terminal sessions")
+    let offlineData = try! JSONSerialization.data(withJSONObject: offlineResult(offline + offlineFooter))
+    let timeout = MCPChannelProbe.responseResult(offlineData, id: "request", deviceID: device, method: fallback.method,
+                                                 error: URLError(.timedOut), statusCode: 200)
+    let httpError = MCPChannelProbe.responseResult(offlineData, id: "request", deviceID: device, method: fallback.method,
+                                                   error: nil, statusCode: 503)
+    func classifyFallback(_ object: [String: Any]) -> ChannelProbeResult {
+        MCPChannelProbe.classify(try! JSONSerialization.data(withJSONObject: object), id: "request", deviceID: device, method: fallback.method)
+    }
+    let offlineResults = [classifyFallback(legacyError), classifyFallback(offlineResult(noLive)), classifyFallback(offlineResult(offline + offlineFooter))]
+    var fallbackWatchdog = ChannelWatchdogState(startedAt: now)
+    for (index, result) in offlineResults.enumerated() {
+        precondition(probeKind(result) == 1)
+        fallbackWatchdog.observed(result, now: now, method: fallback.method)
+        precondition(fallbackWatchdog.failures == index + 1)
+        for unknown in [classifyFallback(ordinaryError), timeout, httpError] {
+            precondition(probeKind(unknown) == 2)
+            fallbackWatchdog.observed(unknown, now: now, method: fallback.method)
+            precondition(fallbackWatchdog.failures == index + 1)
+        }
+    }
+    var fallbackOK = toolOK; fallbackOK["id"] = "request"
+    precondition(probeKind(classifyFallback(fallbackOK)) == 0)
+    fallbackWatchdog.observed(classifyFallback(fallbackOK), now: now, method: fallback.method)
+    precondition(fallbackWatchdog.failures == 0 && fallbackWatchdog.detail.contains("只读 list_sessions"))
+    precondition(probeKind(classifyFallback(offlineResult(offline.replacingOccurrences(of: device, with: "00000000-0000-4000-8000-000000000002")))) == 2)
+    var wrongFallbackDevice = fallbackOK
+    wrongFallbackDevice["result"] = ["content": [["type": "text", "text": "No active terminal sessions"], ["type": "text", "text": "[executed on device: Example Mac (00000000-0000-4000-8000-000000000002)]"]]]
+    precondition(probeKind(classifyFallback(wrongFallbackDevice)) == 2)
+    let oversized = Data(repeating: 32, count: fallback.method.responseLimit) + offlineData
+    precondition(fallback.method.responseLimit == 32 * 1024)
+    precondition(probeKind(MCPChannelProbe.classify(oversized, id: "request", deviceID: device, method: fallback.method)) == 2)
+
+    let enabledBudget = ActiveProbeBudget(directory: dir.appendingPathComponent("event-probe-budget"))
+    precondition(enabledBudget.setEnabled(true, now: now))
+    precondition(enabledBudget.setIntervalSeconds(600, now: now))
+    precondition(enabledBudget.submit(now: now, {}) == nil) // The one ping that discovered the fallback.
+    var eventSnapshot = Snapshot()
+    eventSnapshot.service = "运行中"; eventSnapshot.cloud = "服务器登记在线"
+    var eventIncident = ChannelIncidentState(now: now)
+    func fallbackDue(at time: Date) -> Bool {
+        fallback.method.permitsAutomaticCheck(snapshot: eventSnapshot, incident: eventIncident,
+                                              budget: enabledBudget.status(now: time), now: time)
+    }
+    let due = now.addingTimeInterval(600)
+    precondition(!fallbackDue(at: due), "Online registration with no incident must not use a fallback slot")
+    eventSnapshot.cloud = "设备离线（服务器记录）"
+    precondition(!fallbackDue(at: due.addingTimeInterval(-1)) && fallbackDue(at: due))
+    eventSnapshot.cloud = "服务器登记在线"
+    _ = eventIncident.observe(.channelDisruption, at: due)
+    precondition(fallbackDue(at: due))
+    eventSnapshot.activity.steps = [ActivityStep(id: "business-return", tool: "read_file", detail: "", startedAt: due.addingTimeInterval(-121),
+                                                startedUptime: 0, duration: 1, finished: true)]
+    precondition(!fallbackDue(at: due) && fallbackDue(at: due.addingTimeInterval(1)))
+    eventSnapshot.activity.steps = []
+    eventSnapshot.toolHistory.sourceAvailable = true
+    eventSnapshot.toolHistory.recent = [ToolHistoryRecord(fingerprint: "fallback", timestamp: due, tool: "list_sessions", duration: 0,
+                                                          returned: true, failed: false)]
+    precondition(fallbackDue(at: due), "The fallback's own structured receipt must not be treated as business success")
+    _ = eventIncident.observe(.cloudRealtimeCapacity, at: due)
+    precondition(localRestartSuppressed(for: eventIncident, at: due.addingTimeInterval(299)) && !fallbackDue(at: due.addingTimeInterval(299)))
+    precondition(fallbackDue(at: due.addingTimeInterval(300)))
+    precondition(enabledBudget.setEnabled(false, now: due) && !fallbackDue(at: due.addingTimeInterval(300)))
     print("CommanderGuard self-test passed")
 }
 
@@ -4772,6 +5029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private lazy var channelDecisionJournal = ChannelDecisionJournal(url: channelDecisionURL)
     private var watchdog = ChannelWatchdogState(startedAt: Date())
     private var channelBusy = false
+    private var lastChannelProbe: (method: ChannelProbeMethod, at: Date, result: String)?
     private var lastPingAt: Date?
     private var lastPingResult = "尚无实际检查结果"
     private var deferredReason = "等待首次检查"
@@ -4780,6 +5038,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private var manualPingBusy = false
     private var toolProbeDeferredReason = "等待首次工具检查"
     private var lastActivityPoll = Date.distantPast
+    private var afterRecoveryActivityPoll: (() -> Void)?
     private var recoveryLaunched = false
     private let previewMode: Bool
     private var panelWindow: NSWindow?
@@ -5000,8 +5259,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             }
             return "无活动故障"
         }
-        if let reason = pingUnavailableReason { return "复查已暂停 · \(reason)" }
-        if let reason = activeProbeStatus.blockReason { return "复查已暂停 · \(reason)" }
+        let budget = activeProbeStatus
+        if let reason = budget.permissionBlockReason { return "复查已暂停 · \(reason)" }
+        if MCPChannelProbe.currentMethod == .listSessions {
+            if localRestartSuppressed(for: channelIncident, at: now) { return "等待云端容量恢复 · 暂不发送只读 list_sessions" }
+            if recentChannelToolSuccess(snapshot, now: now) != nil { return "近期业务工具已返回 · 跳过只读 list_sessions" }
+        }
+        if let reason = budget.blockReason { return "等待共享探测间隔 · \(reason)" }
         if channelBusy || manualPingBusy { return "正在复查 · \(category.title)" }
         if let next = channelIncident.nextRecheck, next > now {
             let seconds = max(1, Int(next.timeIntervalSince(now).rounded(.up)))
@@ -5061,9 +5325,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private var activeProbeStatus: ActiveProbeBudget.Status {
         previewMode ? ActiveProbeBudget.Status(enabled: false, intervalSeconds: ActiveProbeBudget.defaultIntervalSeconds, lastSubmittedAt: nil, now: Date(), error: nil) : ActiveProbeBudget.shared.status()
     }
-    private var pingUnavailableReason: String? {
-        MCPChannelProbe.unsupportedInSession ? MCPChannelProbe.unsupportedMessage : nil
-    }
     /// A confirmed manual choice owns the next two distinct shared probe slots.
     private func continueManualVerification() -> Bool {
         guard let record = recoveryLedger.recent.first, record.source == "manual",
@@ -5097,7 +5358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         }
         manualVerificationBusy = true
         if stage == "ping" {
-            let probe = MCPChannelProbe()
+            let probe = MCPChannelProbe(method: .ping)
             probe.run(allowWhenDisabled: true) { result in DispatchQueue.main.async {
                 self.manualVerificationBusy = false
                 guard self.recoveryLedger.recent.first?.source == "manual",
@@ -5118,11 +5379,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 }
                 if updated.save(to: self.recoveryURL) { self.recoveryLedger = updated }
                 else { self.lastRecoveryOutcome = "ping 结果已观察，但记录写入失败" }
-                if !probe.submitted && unsupported { self.lastRecoveryOutcome = "自动连接检查暂不可用；本次通道验证未完成" }
+                if !probe.submitted && unsupported { self.lastRecoveryOutcome = "云端不支持本次授权的 ping 验证" }
                 if probe.submitted { self.recordProbe(result, now: Date(), manual: true) }
                 else if unsupported {
                     self.snapshot.channelState = "通道状态未知"
-                    self.snapshot.channelDetail = "自动连接检查暂不可用：当前 MCP 服务不提供 ping"
+                    self.snapshot.channelDetail = ChannelProbeMethod.fallbackDetail
                 }
                 self.render()
             } }
@@ -5163,8 +5424,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private func pollChannel() {
         let now = Date()
         if continueManualVerification() { return }
-        if pingUnavailableReason != nil { return }
-        if let reason = activeProbeStatus.blockReason {
+        let budget = activeProbeStatus
+        if let reason = budget.blockReason {
             deferredReason = reason
             if snapshot.channelChecked == nil {
                 snapshot.channelState = "未主动验证"
@@ -5173,19 +5434,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             return
         }
         guard !channelBusy, !manualPingBusy, !watchdog.recovering else { return }
-        let due = channelIncident.activeCategory != nil ? channelIncident.recheckDue(now: now) : watchdog.isDue(now: now, intervalSeconds: activeProbeStatus.intervalSeconds)
+        let method = MCPChannelProbe.currentMethod
+        guard method.permitsAutomaticCheck(snapshot: snapshot, incident: channelIncident, budget: budget, now: now) else { return }
+        let due = channelIncident.activeCategory != nil ? channelIncident.recheckDue(now: now) : watchdog.isDue(now: now, intervalSeconds: budget.intervalSeconds)
         guard due else { return }
         watchdog.lastProbe = now
         guard snapshot.service == "运行中" else { recordDeferred("Commander 服务未运行"); return }
         channelBusy = true
-        deferredReason = channelIncident.activeCategory == nil ? "正在检查" : "正在复查持续通道异常"
+        deferredReason = "正在检查 · \(method.displayName)"
         render()
-        let probe = MCPChannelProbe()
+        let probe = MCPChannelProbe(method: method)
         probe.run { result in
             DispatchQueue.main.async {
                 self.channelBusy = false
                 let checkedAt = Date()
-                self.recordProbe(result, now: checkedAt, submitted: probe.submitted)
+                self.recordProbe(result, now: checkedAt, submitted: probe.submitted, method: probe.method)
                 if case .noLiveConnection = result, self.watchdog.failures >= 3 {
                     if localRestartSuppressed(for: self.channelIncident, at: checkedAt) {
                         self.auditChannel(kind: "recovery_decision", result: "restart_suppressed_cloud_capacity",
@@ -5200,18 +5463,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         }
     }
 
-    private func recordProbe(_ result: ChannelProbeResult, now: Date, manual: Bool = false, submitted: Bool = true) {
+    private func recordProbe(_ result: ChannelProbeResult, now: Date, manual: Bool = false, submitted: Bool = true, method: ChannelProbeMethod = .ping) {
         guard submitted else {
-            recordDeferred(probeDescription(result)); return
+            recordDeferred(probeDescription(result, method: method)); return
         }
         if case .healthy = result, let pending = pendingRecoveryVerification {
-            verifyPendingRecovery(now: now, currentPID: servicePID(), oldProcessExited: kill(pending.old, 0) == -1 && errno == ESRCH)
+            verifyPendingRecovery(now: now, currentPID: servicePID(), oldProcessExited: kill(pending.old, 0) == -1 && errno == ESRCH, method: method)
         }
         if case .healthy = result { snapshot.channelResolvedAt = now }
-        lastPingAt = now; lastPingResult = probeDescription(result); deferredReason = "未延后"
+        rememberChannelProbe(result, method: method, at: now); deferredReason = "未延后"
         manualNotice = nil
-        if manual { watchdog.observedManual(result, now: now) }
-        else { watchdog.observed(result, now: now) }
+        if manual { watchdog.observedManual(result, now: now, method: method) }
+        else { watchdog.observed(result, now: now, method: method) }
         snapshot.channelState = watchdog.status; snapshot.channelDetail = watchdog.detail
         snapshot.channelFailures = watchdog.failures; snapshot.channelChecked = now
 
@@ -5236,10 +5499,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         render()
     }
 
-    private func verifyPendingRecovery(now: Date, currentPID: Int32?, oldProcessExited: Bool) {
+    private func verifyPendingRecovery(now: Date, currentPID: Int32?, oldProcessExited: Bool, method: ChannelProbeMethod = .ping) {
         guard let pending = pendingRecoveryVerification else { return }
         if recoveryConfirmed(oldPID: pending.old, newPID: pending.new, currentPID: currentPID, oldProcessExited: oldProcessExited, probe: .healthy) {
-            lastRecoveryOutcome = "服务 PID 已变化，后续实际 ping 成功"
+            lastRecoveryOutcome = "服务 PID 已变化，后续实际 \(method.displayName) 成功"
             verifiedRestart = pending
             pendingRecoveryVerification = nil
             auditChannel(kind: "recovery", result: "restart_confirmed", action: "channel_recovered", at: now)
@@ -5290,14 +5553,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         if activity.error { return "调用日志暂时不可读，无法确认空闲" }
         if activity.catchingUp { return "调用日志追赶中（剩余 \(activity.backlogBytes) 字节）" }
         if activity.pendingLine { return "等待调用日志当前行写完" }
-        if activity.coverageGap { return "日志覆盖缺口：\(activity.gapReason)；无法确认空闲" }
+        if activity.coverageGap || !activity.idleProven {
+            let history = snapshot.toolHistory
+            if !history.sourceAvailable { return "结构化工具历史不可读，无法交叉确认空闲" }
+            if history.backlogBytes > 0 || history.tailUnconfirmed { return "结构化工具历史尚未读完或含无法确认的记录" }
+            return "日志缺少完整覆盖；等待本机日志及结构化历史满 5 分钟静默"
+        }
         return "调用状态尚未确认"
     }
     @objc private func manualCheck() {
-        if let reason = pingUnavailableReason { manualCheckBlocked(reason); return }
         if let reason = activeProbeStatus.blockReason { manualCheckBlocked(reason); return }
         guard !watchdog.recovering else { manualCheckBlocked("自动恢复处理中，暂不能手动检查"); return }
-        guard !channelBusy, !manualPingBusy else { manualCheckBlocked("已有连接检查进行中"); return }
+        guard !channelBusy, !manualPingBusy, !manualVerificationBusy else { manualCheckBlocked("已有连接检查进行中"); return }
         guard channelIncident.activeCategory != nil || Date().timeIntervalSince(watchdog.startedAt) >= 90 else { manualCheckBlocked("启动等待中，暂不能手动检查"); return }
         guard snapshot.service == "运行中" else { manualCheckBlocked("Commander 服务未运行"); return }
         manualNotice = nil; manualPingBusy = true; deferredReason = "手动检查进行中"; render()
@@ -5305,8 +5572,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         probe.run { result in
             DispatchQueue.main.async {
                 self.manualPingBusy = false
-                self.recordProbe(result, now: Date(), manual: true, submitted: probe.submitted)
-                self.manualNotice = probe.submitted ? "手动检查已完成：一次 ping；\(self.probeDescription(result))" : "未发送 ping：\(self.probeDescription(result))"; self.render()
+                self.recordProbe(result, now: Date(), manual: true, submitted: probe.submitted, method: probe.method)
+                let description = self.probeDescription(result, method: probe.method)
+                self.manualNotice = probe.submitted ? "手动检查已完成：\(description)" : "未发送 \(probe.method.displayName)：\(description)"
+                self.render()
             }
         }
     }
@@ -5396,7 +5665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             auditChannel(kind: "recovery_decision", result: "deferred_cooldown", action: "retry_later", at: now)
             render(); return
         }
-        guard activitySafeForRecovery(snapshot.activity) else {
+        guard localIdleCandidate(at: now) != nil else {
             snapshot.channelDetail = "本机调用或日志状态阻止恢复"
             auditChannel(kind: "recovery_decision", result: "deferred_activity_or_log", action: "no_restart", at: now)
             render(); return
@@ -5405,67 +5674,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         recoveryLaunched = false
         auditChannel(kind: "recovery_decision", result: "safety_checks_started", action: "evaluate_restart", at: now)
         DispatchQueue.global(qos: .utility).async {
-            guard let pid = self.servicePID(), CommanderProcessTree.safe(servicePID: pid) else {
-                DispatchQueue.main.async { self.abortRecovery("进程树未知或含其他子进程；未重启", auditCode: "deferred_process_tree") }
+            guard let pid = self.servicePID(), CommanderProcessTree.safe(servicePID: pid),
+                  let impact = RestartImpact.capture(servicePID: pid), impact.groupPeerCount == 0 else {
+                DispatchQueue.main.async { self.abortRecovery("进程树未知或含额外进程；未重启", auditCode: "deferred_process_tree") }
                 return
             }
             DispatchQueue.main.async {
-                guard self.recoveryGateOpen(oldPID: pid) else { self.abortRecovery("本机调用状态或自动恢复设置已变化；未重启", auditCode: "deferred_gate_changed"); return }
+                guard self.recoveryGateOpen(at: Date()) else { self.abortRecovery("调用、通道或恢复设置已变化；未重启", auditCode: "deferred_gate_changed"); return }
                 Monitor.shared.checkOutstandingCalls { idle, error in
+                    guard self.watchdog.recovering else { return }
                     guard idle == true else { self.abortRecovery(error ?? "云端待执行调用状态未知；未重启", auditCode: "deferred_outstanding_calls_unknown_or_busy"); return }
-                    guard self.recoveryGateOpen(oldPID: pid) else { self.abortRecovery("本机调用状态或自动恢复设置已变化；未重启", auditCode: "deferred_gate_changed"); return }
-                    DispatchQueue.global(qos: .utility).async {
-                        let safe = self.servicePID() == pid && CommanderProcessTree.safe(servicePID: pid)
-                        DispatchQueue.main.async {
-                            guard safe, self.recoveryGateOpen(oldPID: pid) else { self.abortRecovery("服务进程或本机调用状态已变化；未重启", auditCode: "deferred_process_or_activity_changed"); return }
-                            self.startRecovery(oldPID: pid)
-                        }
+                    let cloudCheckedAt = Date()
+                    // Refresh both files after the cloud response before entering the final gate.
+                    self.afterRecoveryActivityPoll = {
+                        self.startRecovery(oldPID: pid, approvedImpact: impact, cloudIdle: idle, cloudCheckedAt: cloudCheckedAt)
                     }
+                    self.pollActivity()
                 }
             }
         }
     }
-    private func recoveryGateOpen(oldPID: Int32) -> Bool {
-        !manualPreparing && !manualVerificationBusy && activeProbeStatus.permissionBlockReason == nil && watchdog.recovering && recoveryLedger.autoRecoveryEnabled && recoveryLedger.canAttempt(at: Date()) &&
-        snapshot.service == "运行中" && activitySafeForRecovery(snapshot.activity) && !activityBusy &&
-        Date().timeIntervalSince(lastActivityPoll) < 3
+    private func localIdleCandidate(at now: Date) -> RecoveryIdleEvidence? {
+        RecoveryIdleEvidence.localCandidate(snapshot.activity, history: snapshot.toolHistory, now: now)
+    }
+    private func recoveryGateOpen(at now: Date) -> Bool {
+        !manualPreparing && !manualVerificationBusy && activeProbeStatus.permissionBlockReason == nil &&
+        watchdog.recovering && watchdog.failures >= 3 && !localRestartSuppressed(for: channelIncident, at: now) &&
+        recoveryLedger.autoRecoveryEnabled && recoveryLedger.canAttempt(at: now) && snapshot.service == "运行中"
     }
     private func abortRecovery(_ detail: String, auditCode: String = "deferred_unspecified") {
         watchdog.recovering = false
         recoveryLaunched = false
+        afterRecoveryActivityPoll = nil
         snapshot.channelDetail = detail
         auditChannel(kind: "recovery_decision", result: auditCode, action: "no_restart")
         render()
     }
     private func startRecovery(oldPID: Int32, source: String = "automatic", approvedImpact: RestartImpact? = nil,
-                               manualGrant: ManualRestartGrant? = nil, verifyManually: Bool = false) {
-        guard source == "manual" || recoveryGateOpen(oldPID: oldPID) else { abortRecovery("恢复前状态已变化；未重启", auditCode: "deferred_gate_changed"); return }
+                               manualGrant: ManualRestartGrant? = nil, verifyManually: Bool = false,
+                               cloudIdle: Bool? = nil, cloudCheckedAt: Date? = nil) {
+        let automatic = source == "automatic"
+        if automatic && !watchdog.recovering { return }
         guard servicePID() == oldPID, let impact = RestartImpact.capture(servicePID: oldPID),
-              source == "manual" ? (approvedImpact?.identity == impact.identity) : (impact.groupPeerCount == 0 && CommanderProcessTree.safe(servicePID: oldPID)),
               recoveryLedger.canAttempt(at: Date()) else {
-            abortRecovery("服务身份、进程组或冷却状态已变化；未重启", auditCode: "deferred_process_or_activity_changed"); return
+            abortRecovery("服务身份或冷却状态已变化；未重启", auditCode: "deferred_process_or_activity_changed"); return
         }
-        if source == "manual" {
-            guard var grant = manualGrant,
+        let idleEvidence: RecoveryIdleEvidence?
+        if automatic {
+            let safe = CommanderProcessTree.safe(servicePID: oldPID)
+            let now = Date()
+            guard approvedImpact?.started == impact.started, recoveryGateOpen(at: now), !activityBusy,
+                  (0..<3).contains(now.timeIntervalSince(lastActivityPoll)),
+                  let cloudCheckedAt, (0..<3).contains(now.timeIntervalSince(cloudCheckedAt)),
+                  let evidence = RecoveryIdleEvidence.confirmed(local: localIdleCandidate(at: now), cloudIdle: cloudIdle,
+                                                               processTreeSafe: safe, impact: impact) else {
+                abortRecovery("恢复前复核未通过：调用、通道、进程或设置状态已变化；未重启", auditCode: "deferred_gate_changed"); return
+            }
+            idleEvidence = evidence
+        } else {
+            guard approvedImpact?.identity == impact.identity,
+                  var grant = manualGrant,
                   grant.consume(matching: impact.identity + "|" + manualActivityIdentity(), now: Date()) else {
                 abortRecovery("一次授权已过期或影响范围变化；未重启", auditCode: "deferred_manual_consent_expired"); return
             }
+            idleEvidence = nil
         }
         let attemptAt = Date()
         var next = recoveryLedger
         let initial = RecoveryAttemptRecord(source: source, startedAt: attemptAt, oldPID: oldPID,
-                                            oldStarted: impact.started, affectedCount: impact.affectedCount)
+                                            oldStarted: impact.started, affectedCount: impact.affectedCount, idleEvidence: idleEvidence)
         next.begin(initial)
         guard next.save(to: recoveryURL) else { abortRecovery("无法安全保存恢复记录；未重启", auditCode: "deferred_cooldown_persist_failed"); return }
         recoveryLedger = next
         auditChannel(kind: "recovery", result: "restart_started", action: source == "manual" ? "manual_local_restart" : "automatic_local_restart", at: attemptAt)
         lastRecoveryOutcome = "恢复进行中"
-        snapshot.channelState = "正在恢复通道"; snapshot.channelDetail = "恢复尝试已保存，正在重启固定的 Commander 服务"; render()
+        snapshot.channelState = "正在恢复通道"; snapshot.channelDetail = "恢复尝试已保存，正在重启固定的 Commander 服务"
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = ["kickstart", "-k", "gui/\(getuid())/com.wuwendi.remote-desktop-commander"]
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { recoveryFinished(oldPID: oldPID, newPID: nil, result: .unknown("launchctl 无法启动"), source: source, execution: "launch_failed"); return }
         recoveryLaunched = true
+        render()
         DispatchQueue.global(qos: .utility).async {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
             p.waitUntilExit()
@@ -5485,13 +5774,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 }
                 return
             }
-            let probe = MCPChannelProbe()
-            probe.run { result in DispatchQueue.main.async { self.recoveryFinished(oldPID: oldPID, newPID: newPID, result: result, submitted: probe.submitted, source: source, newStarted: RestartImpact.capture(servicePID: newPID)?.started) } }
+            let started = RestartImpact.capture(servicePID: newPID)?.started
+            DispatchQueue.main.async {
+                let probe = MCPChannelProbe()
+                guard probe.method.permitsAutomaticCheck(snapshot: self.snapshot, incident: self.channelIncident, budget: self.activeProbeStatus, now: Date()) else {
+                    self.recoveryFinished(oldPID: oldPID, newPID: newPID, result: .unknown("等待符合条件的通道检查"), source: source, newStarted: started, method: probe.method)
+                    return
+                }
+                probe.run { result in DispatchQueue.main.async {
+                    self.recoveryFinished(oldPID: oldPID, newPID: newPID, result: result, submitted: probe.submitted, source: source, newStarted: started, method: probe.method)
+                } }
+            }
         }
     }
     private func recoveryFinished(oldPID: Int32, newPID: Int32?, result: ChannelProbeResult, submitted: Bool = false,
                                   source: String = "automatic", execution: String = "changed", newStarted: String? = nil,
-                                  verifyManually: Bool = false) {
+                                  verifyManually: Bool = false, method: ChannelProbeMethod = .ping) {
         let finishedAt = Date()
         watchdog.recovering = false; recoveryLaunched = false
         if let newPID { ownRestartObserved = (oldPID, newPID) }
@@ -5515,14 +5813,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         }
         if next.save(to: recoveryURL) { recoveryLedger = next }
         else { lastRecoveryOutcome = "服务执行结果已观察，但恢复记录写入失败" }
-        if submitted { lastPingAt = finishedAt; lastPingResult = probeDescription(result); snapshot.channelChecked = lastPingAt }
+        if submitted { rememberChannelProbe(result, method: method, at: finishedAt); snapshot.channelChecked = finishedAt }
         if let newPID, serviceChanged { pendingRecoveryVerification = (oldPID, newPID) }
         if lastRecoveryOutcome != "服务执行结果已观察，但恢复记录写入失败" {
-            lastRecoveryOutcome = newPID == nil ? resultMessageForMissingRecoveryProbe(result) : probeDescription(result)
+            lastRecoveryOutcome = newPID == nil ? resultMessageForMissingRecoveryProbe(result) : probeDescription(result, method: method)
         }
         if submitted && serviceChanged && recoveryConfirmed(oldPID: oldPID, newPID: newPID, currentPID: currentPID, oldProcessExited: oldExited, probe: result) {
             pendingRecoveryVerification = nil
-            watchdog.failures = 0; snapshot.channelState = "通道已恢复"; snapshot.channelDetail = "服务 PID 已变化，后续 MCP ping 成功"
+            watchdog.failures = 0; snapshot.channelState = "通道已恢复"; snapshot.channelDetail = "服务 PID 已变化，后续 \(method.displayName) 成功"
+            snapshot.channelResolvedAt = finishedAt
             auditChannel(kind: "recovery", result: "restart_confirmed", action: "channel_recovered", at: finishedAt)
             markChannelIncidentRecovered(at: finishedAt, result: "recovered_after_guarded_restart")
             if let newPID {
@@ -5530,17 +5829,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 pollActivity()
             }
         } else {
-            snapshot.channelState = "恢复尚未确认"; snapshot.channelDetail = !serviceChanged ? "服务变化尚未确认；\(probeDescription(result))" : submitted ? "服务已重启，但后续 MCP ping 未成功（\(probeDescription(result))）" : "服务已重启，等待下次实际 ping 确认（\(probeDescription(result))）"
+            snapshot.channelState = "恢复尚未确认"; snapshot.channelDetail = !serviceChanged ? "服务变化尚未确认；\(probeDescription(result, method: method))" : submitted ? "服务已重启；通道验证未通过（\(probeDescription(result, method: method))）" : "服务已重启，等待通道确认（\(probeDescription(result, method: method))）"
             auditChannel(kind: "recovery", result: "restart_unconfirmed", action: "retain_fault_history", at: finishedAt)
             if channelIncident.activeCategory != nil { channelIncident.scheduleAfterCheck(now: finishedAt); saveChannelIncident() }
         }
         snapshot.channelFailures = watchdog.failures; render()
     }
-    private func probeDescription(_ result: ChannelProbeResult) -> String {
-        switch result { case .healthy: return "ping 成功"; case .noLiveConnection: return "设备连接仍不可用"; case .unknown(let message): return message }
+    private func rememberChannelProbe(_ result: ChannelProbeResult, method: ChannelProbeMethod, at: Date) {
+        let description = probeDescription(result, method: method)
+        lastChannelProbe = (method, at, description)
+        if method == .ping { lastPingAt = at; lastPingResult = description }
+    }
+    private func probeDescription(_ result: ChannelProbeResult, method: ChannelProbeMethod = .ping) -> String {
+        switch result {
+        case .healthy: return "\(method.displayName) 成功"
+        case .noLiveConnection: return "\(method.displayName) 确认设备无实时连接"
+        case .unknown(let message): return message
+        }
     }
     private func resultMessageForMissingRecoveryProbe(_ result: ChannelProbeResult) -> String {
-        switch result { case .healthy, .noLiveConnection: return "本次运行未观察到恢复后 ping 结果"; case .unknown(let message): return message }
+        switch result { case .healthy, .noLiveConnection: return "本次运行未观察到恢复后通道检查结果"; case .unknown(let message): return message }
     }
     private func servicePID() -> Int32? {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = ["print", "gui/\(getuid())/com.wuwendi.remote-desktop-commander"]
@@ -5572,7 +5880,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         let restart = verifiedRestart; verifiedRestart = nil
         let checkProcessEpoch = Date().timeIntervalSince(lastActivityPIDCheck) >= 30
         if checkProcessEpoch { lastActivityPIDCheck = Date() }
-        let now = Date(), pollHistory = now.timeIntervalSince(lastToolHistoryPoll) >= 5
+        let afterPoll = afterRecoveryActivityPoll
+        afterRecoveryActivityPoll = nil
+        let now = Date(), pollHistory = afterPoll != nil || now.timeIntervalSince(lastToolHistoryPoll) >= 5
         if pollHistory { lastToolHistoryPoll = now }
         activityBusy = true
         DispatchQueue.global(qos: .utility).async {
@@ -5605,10 +5915,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             let timeline = self.timelineReader.summary
             DispatchQueue.main.async {
                 for (old, new) in externalChanges { self.recordExternalRestart(oldPID: old, newPID: new) }
-                self.snapshot.activity = value; self.snapshot.toolHistory = history; self.snapshot.timeline = timeline; self.lastActivityPoll = Date(); self.activityBusy = false
+                self.snapshot.activity = value; self.snapshot.toolHistory = history; self.snapshot.timeline = timeline; self.lastActivityPoll = now; self.activityBusy = false
                 self.processChannelTimeline(timeline, now: Date())
                 self.refreshToolExecutionFromActivity(value)
+                afterPoll?()
                 self.render()
+                if self.afterRecoveryActivityPoll != nil { self.pollActivity() }
             }
         }
     }
@@ -5680,15 +5992,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         guard recoveryLedger.autoRecoveryEnabled else { return "已关闭" }
         if let reason = activeProbeStatus.permissionBlockReason { return "已暂停 · \(reason)" }
         if localRestartSuppressed(for: channelIncident, at: Date()) {
-            return pingUnavailableReason == nil ? "云端容量异常 · 不重启本机 · 退避复查" : "云端容量异常 · 不重启本机 · 复查已暂停"
+            return "云端容量异常 · \(channelIncidentHandling())"
         }
-        if watchdog.recovering { return "恢复中" }
+        if watchdog.recovering {
+            if recoveryLaunched, let evidence = recoveryLedger.recent.first?.idleEvidence { return "恢复中 · \(evidence.label)" }
+            return recoveryLaunched ? "恢复中" : "正在复核调用、云端队列与进程树"
+        }
         guard recoveryLedger.canAttempt(at: Date()) else { return "已开启 · 冷却中" }
         guard snapshot.service == "运行中" else { return "已开启 · 等待 Commander 服务" }
-        if !activitySafeForRecovery(snapshot.activity) { return "已开启 · 暂缓：\(activityDeferralReason(snapshot.activity))" }
-        if let reason = pingUnavailableReason { return "已开启 · 暂缓：\(reason)" }
-        if channelIncident.activeCategory != nil { return "已开启 · \(channelIncidentHandling())" }
         let now = Date()
+        guard let candidate = localIdleCandidate(at: now) else { return "已开启 · 暂缓：\(activityDeferralReason(snapshot.activity))" }
+        if candidate == .quietCrossChecked { return "已开启 · 本机日志及历史已静默；重启前仍须复核云端队列和进程树" }
+        if channelIncident.activeCategory != nil { return "已开启 · \(channelIncidentHandling())" }
+        if MCPChannelProbe.currentMethod == .listSessions { return "已开启 · 事件驱动的只读 list_sessions" }
         return channelIndicator(service: snapshot.service, state: snapshot.channelState, checked: snapshot.channelChecked, successfulToolAt: recentChannelToolSuccess(snapshot, now: now), disconnectedAt: snapshot.channelDisconnectedAt, resolvedAt: snapshot.channelResolvedAt, now: now) == "●"
             ? "已开启 · 监测中，当前无需恢复" : "已开启 · 等待下一次通道检查"
     }
@@ -5921,12 +6237,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             String(snapshot.activity.activeCount), snapshot.toolExecutionState,
             String(snapshot.errorCount), quota.state.rawValue,
             channelIncident.activeCategory?.rawValue ?? "",
-            String(watchdog.recovering),
+            String(watchdog.recovering), MCPChannelProbe.currentMethod.rawValue,
         ].joined(separator: "|")
         let criticalKey = [
             snapshot.service, snapshot.channelState,
             channelIncident.activeCategory?.rawValue ?? "",
-            String(watchdog.recovering),
+            String(watchdog.recovering), MCPChannelProbe.currentMethod.rawValue,
         ].joined(separator: "|")
         guard statusPersistenceGate.shouldPersist(key: key, criticalKey: criticalKey, now: now) else { return }
         ageQuota()
@@ -5951,9 +6267,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 ?? (displayedChannelState == "通道正常" ? snapshot.channelChecked : nil)
         if var channel = object["channel"] as? [String: Any] {
             channel["display_state"] = displayedChannelState
-            channel["display_detail"] = channelIncident.activeCategory.map { _ in channelIncidentHandling(now: displayNow) } ?? channelEvidenceDetail(snapshot, now: displayNow)
+            let method = MCPChannelProbe.currentMethod
+            let detail = channelIncident.activeCategory.map { _ in channelIncidentHandling(now: displayNow) } ?? channelEvidenceDetail(snapshot, now: displayNow)
+            channel["display_detail"] = method == .listSessions ? "\(detail)；\(ChannelProbeMethod.fallbackDetail)" : detail
+            channel["probe_method"] = method.rawValue
+            channel["last_probe_method"] = lastChannelProbe?.method.rawValue as Any? ?? NSNull()
+            channel["last_probe_at"] = lastChannelProbe.map { ISO8601DateFormatter.flex.string(from: $0.at) } as Any? ?? NSNull()
+            channel["last_probe_result"] = lastChannelProbe?.result as Any? ?? NSNull()
+            channel["last_recovery_idle_evidence"] = recoveryLedger.recent.first?.idleEvidence?.label as Any? ?? NSNull()
             channel["evidence_at"] = displayedChannelTime.map(ISO8601DateFormatter.flex.string(from:)) as Any? ?? NSNull()
             object["channel"] = channel
+        }
+        if var activity = object["activity"] as? [String: Any] {
+            let candidate = localIdleCandidate(at: displayNow)
+            activity["idle_confirmation"] = candidate == .completeLog ? RecoveryIdleEvidence.completeLog.label as Any : NSNull()
+            activity["quiet_local_evidence_ready"] = candidate == .quietCrossChecked
+            object["activity"] = activity
         }
         let probeBudget = activeProbeStatus
         object["recovery_attempts"] = recoveryLedger.recent.map { record in
@@ -5963,7 +6292,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
              "new_pid": record.newPID as Any? ?? NSNull(), "new_started": record.newStarted as Any? ?? NSNull(),
              "affected_process_count": record.affectedCount, "execution": record.execution,
              "service": record.service, "channel": record.channel, "tool": record.tool,
-             "business": record.business] as [String: Any]
+             "business": record.business, "idle_evidence": record.idleEvidence?.rawValue as Any? ?? NSNull(),
+             "idle_evidence_detail": record.idleEvidence?.label as Any? ?? NSNull()] as [String: Any]
         }
         object["active_probing"] = ["enabled": probeBudget.enabled, "interval_seconds": probeBudget.intervalSeconds, "estimated_calls_per_day": probeBudget.dailyEstimate, "last_submitted_at": probeBudget.lastSubmittedAt.map(ISO8601DateFormatter.flex.string(from:)) as Any? ?? NSNull(), "next_allowed_at": probeBudget.nextAllowedAt.map(ISO8601DateFormatter.flex.string(from:)) as Any? ?? NSNull(), "blocked_reason": probeBudget.blockReason as Any? ?? NSNull(), "billing_confirmed_free": false]
         object["tool_execution"] = ["state": snapshot.toolExecutionState, "detail": snapshot.toolExecutionDetail, "checked_at": snapshot.toolExecutionChecked.map(ISO8601DateFormatter.flex.string(from:)) as Any? ?? NSNull(), "fresh": toolExecutionFresh(snapshot, now: Date()), "evidence_ttl_seconds": Int(toolExecutionEvidenceTTL), "probe_deferred_reason": toolProbeDeferredReason]
@@ -6156,7 +6486,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         let now = Date()
         let channel = channelSummary(snapshot, now: now)
         compactLabels[0].stringValue = channelIncident.activeCategory?.title ?? channel
-        compactLabels[0].toolTip = channelEvidenceDetail(snapshot, now: now)
+        let probeMode = MCPChannelProbe.currentMethod == .listSessions ? ChannelProbeMethod.fallbackDetail : nil
+        compactLabels[0].toolTip = [channelEvidenceDetail(snapshot, now: now), probeMode].compactMap { $0 }.joined(separator: "；")
         compactLabels[0].textColor = channelIncident.activeCategory == nil ? GuardPalette.secondary : GuardPalette.amber
         let tool = toolExecutionSummary(now: now)
         compactLabels[1].stringValue = tool == "工具执行已验证" ? "最近一次已验证" : tool
@@ -6361,7 +6692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         probeToggle.toolTip = "默认关闭，计费关系未确认。开启后按所选间隔发送一次 ping；自动、手动、命令行及恢复后检查共用持久间隔，失败也开始计时，不自动附加工具检查。关闭阻止新的云端工具请求并暂停自动恢复；已提交请求可能仍计费。本机观察、设备状态与额度同步继续。"
         probeToggle.isEnabled = !previewMode
         panelProbeToggle = probeToggle
-        let probeBudget = label(pingUnavailableReason ?? activeProbeStatus.display, size: 11, color: .secondaryLabelColor)
+        let probeBudget = label(activeProbeStatus.display, size: 11, color: .secondaryLabelColor)
         let probeInterval = NSPopUpButton()
         probeInterval.addItems(withTitles: ActiveProbeBudget.intervalTitles)
         probeInterval.selectItem(at: ActiveProbeBudget.intervalOptions.firstIndex(of: activeProbeStatus.intervalSeconds) ?? ActiveProbeBudget.defaultIntervalIndex)
@@ -6466,18 +6797,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         if let category = channelIncident.activeCategory {
             updatePanelText(panelConnection, to: category.title)
             panelConnection?.textColor = category == .cloudRealtimeCapacity ? GuardPalette.amber : .systemRed
-            updatePanelText(panelConnectionTime, to: referenceTime(lastPingAt))
+            updatePanelText(panelConnectionTime, to: referenceTime(lastChannelProbe?.at))
             let detail = channelIncidentHandling(now: now)
             updatePanelText(panelConnectionDetail, to: middleTruncate(detail, limit: 56))
-            panelConnectionDetail?.toolTip = detail
+            panelConnectionDetail?.toolTip = MCPChannelProbe.currentMethod == .listSessions ? "\(detail)；\(ChannelProbeMethod.fallbackDetail)" : detail
         } else {
             updatePanelText(panelConnection, to: channelLive)
             let toolSuccessAt = recentChannelToolSuccess(snapshot, now: now)
             let marker = channelIndicator(service: snapshot.service, state: snapshot.channelState, checked: snapshot.channelChecked, successfulToolAt: toolSuccessAt, disconnectedAt: snapshot.channelDisconnectedAt, resolvedAt: snapshot.channelResolvedAt, now: now)
             panelConnection?.textColor = marker == "●" ? GuardPalette.green : (marker == "!" ? .systemRed : GuardPalette.text)
-            updatePanelText(panelConnectionTime, to: referenceTime(toolSuccessAt ?? lastPingAt))
+            updatePanelText(panelConnectionTime, to: referenceTime(toolSuccessAt ?? lastChannelProbe?.at))
             let evidenceDetail = toolSuccessAt != nil || channelLive == "通道待确认" ? channelEvidenceDetail(snapshot, now: now) : displayPingResult(manualPingBusy || channelBusy ? deferredReason : snapshot.channelDetail)
-            let channelDetail = [manualNotice.map(displayPingResult), evidenceDetail].compactMap { $0 }.joined(separator: "；")
+            let probeMode = MCPChannelProbe.currentMethod == .listSessions ? ChannelProbeMethod.fallbackDetail : nil
+            let channelDetail = [manualNotice.map(displayPingResult), evidenceDetail, probeMode].compactMap { $0 }.joined(separator: "；")
             updatePanelText(panelConnectionDetail, to: middleTruncate(channelDetail, limit: 56))
             panelConnectionDetail?.toolTip = channelDetail
         }
@@ -6506,17 +6838,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
 
         let probeStatus = activeProbeStatus
         panelProbeToggle?.state = probeStatus.enabled ? .on : .off
-        updatePanelText(panelProbeBudget, to: pingUnavailableReason ?? probeStatus.display)
+        let probeMethod = MCPChannelProbe.currentMethod
+        let probeMode = probeMethod == .listSessions ? ChannelProbeMethod.fallbackDetail : nil
+        updatePanelText(panelProbeBudget, to: [probeStatus.display, probeMode].compactMap { $0 }.joined(separator: "\n"))
+        if panelManualCheck?.title != probeMethod.manualTitle { panelManualCheck?.title = probeMethod.manualTitle }
         if !probeIntervalMenuOpen { panelProbeIntervalPicker?.selectItem(at: ActiveProbeBudget.intervalOptions.firstIndex(of: probeStatus.intervalSeconds) ?? ActiveProbeBudget.defaultIntervalIndex) }
-        panelManualCheck?.isEnabled = !previewMode && pingUnavailableReason == nil && probeStatus.blockReason == nil && !manualPingBusy && !channelBusy && !watchdog.recovering
         let manualReason = (previewMode ? "预览中，按钮不会发送请求" : nil)
-            ?? pingUnavailableReason
             ?? probeStatus.blockReason
             ?? (watchdog.recovering ? "自动恢复处理中，暂不能检查" : nil)
-            ?? (channelBusy || manualPingBusy ? "已有检查进行中" : nil)
+            ?? (channelBusy || manualPingBusy || manualVerificationBusy ? "已有检查进行中" : nil)
             ?? (snapshot.service != "运行中" ? "Commander 服务未运行" : nil)
             ?? (channelIncident.activeCategory == nil && Date().timeIntervalSince(watchdog.startedAt) < 90 ? "启动等待中，暂不能检查" : nil)
-        let checkGuidance = manualReason.map { "暂不可检查：\($0)" } ?? "手动 ping 会占用一次所选检查间隔"
+        panelManualCheck?.isEnabled = manualReason == nil
+        let checkGuidance = manualReason.map { "暂不可检查：\($0)" } ?? "手动 \(probeMethod.displayName) 会占用一次所选检查间隔"
         updatePanelText(panelManualCheckStatus, to: [manualNotice.map(displayPingResult), checkGuidance].compactMap { $0 }.joined(separator: "\n"))
         panelManualCheckStatus?.textColor = manualReason?.contains("失败") == true || manualReason?.contains("异常") == true ? .systemOrange : .secondaryLabelColor
         panelRecoveryToggle?.state = recoveryLedger.autoRecoveryEnabled ? .on : .off
@@ -6648,10 +6982,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             }
             if activity.error {
                 activityRows.append(("注意", "本机操作日志暂时不可读；Guard 不会据此判断空闲或自动重启"))
-            } else if activity.coverageGap {
-                activityRows.append(("注意", "本机操作日志存在覆盖缺口；Guard 会保持保守，不自动重启"))
             } else if activity.catchingUp || activity.pendingLine {
                 activityRows.append(("注意", "本机操作日志仍在追赶；Guard 暂不判断为空闲"))
+            } else if activity.coverageGap || !activity.idleProven {
+                activityRows.append(("注意", "日志缺少完整覆盖；自动恢复需要 5 分钟静默、结构化历史、云端队列及进程树共同印证"))
             }
             activityRows.append(("自动恢复", recoveryAvailability()))
             let headline = activity.activeCount > 0 ? "当前任务受到保护" : (activity.error || activity.coverageGap ? "本机任务状态待确认" : "本机运行状态")
@@ -6759,14 +7093,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             let source = ["automatic": "自动恢复", "manual": "人工授权", "external": "外部变化"][record.source] ?? "未知来源"
             let execution = ["started": "执行结果未知", "launch_failed": "启动失败", "exit_failed": "命令失败", "pid_unchanged": "未确认进程变化", "changed": "命令完成并观察到新 PID", "observed": "观察到外部变化"][record.execution] ?? "未知"
             let service = record.service == "changed" ? "固定服务新实例已确认" : "固定服务变化未确认"
-            let channel = ["healthy": "ping 成功", "offline": "设备仍离线", "failed": "检查失败或未知", "waiting": "等待共享探测间隔", "unknown": "未验证"][record.channel] ?? "未知"
+            let channel = ["healthy": "通道检查成功", "offline": "设备仍离线", "failed": "检查失败或未知", "waiting": "等待共享探测间隔", "unknown": "未验证"][record.channel] ?? "未知"
             let tool = ["verified": "list_sessions 已执行", "failed": "检查失败或未知", "waiting": "等待后续共享探测间隔", "unknown": "未验证"][record.tool] ?? "未知"
             datedSections.append((record.startedAt, "最近恢复 · \(source)", [
                 ("开始", displayEvidenceTime(record.startedAt)),
                 ("进程", "原 PID \(record.oldPID) → \(record.newPID.map(String.init) ?? "未确认") · 预计影响 \(record.affectedCount) 个进程"),
-                ("执行", execution), ("本机服务", service), ("消息通道", channel), ("工具执行", tool),
-                ("原业务", "状态未知；Guard 不会自动重放原任务，请人工核对")
-            ]))
+                ("执行", execution), ("本机服务", service), ("消息通道", channel), ("工具执行", tool)
+            ] + (record.idleEvidence.map { [("重启前空闲证据", $0.label)] } ?? []) +
+                [("原业务", "状态未知；Guard 不会自动重放原任务，请人工核对")]))
         }
 
         if let recentCategory = channelIncident.recentCategory {
@@ -6780,7 +7114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             if channelIncident.activeCategory == nil {
                 issueRows.append(("恢复", displayEvidenceTime(channelIncident.recoveredAt)))
             }
-            if let lastPingAt { issueRows.append(("最近探测", "\(displayEvidenceTime(lastPingAt)) · \(displayPingResult(lastPingResult))")) }
+            if let probe = lastChannelProbe { issueRows.append(("最近探测", "\(displayEvidenceTime(probe.at)) · \(displayPingResult(probe.result))")) }
             if let lastRecoveryOutcome { issueRows.append(("恢复结果", lastRecoveryOutcome)) }
             datedSections.append((channelIncident.lastSeen ?? channelIncident.firstSeen ?? .distantPast, "Commander 连接", issueRows))
         }
@@ -7167,7 +7501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         snapshot.channelState = "通道畅通"; snapshot.channelDetail = "最近一次检查通过 · 示例"
         snapshot.channelChecked = now.addingTimeInterval(-38)
         snapshot.toolExecutionState = "已验证"; snapshot.toolExecutionDetail = "复用最近真实工具调用成功记录 · 示例"; snapshot.toolExecutionChecked = now.addingTimeInterval(-26)
-        lastPingAt = snapshot.channelChecked; lastPingResult = "ping 成功 · 示例"
+        if let checked = snapshot.channelChecked { rememberChannelProbe(.healthy, method: .ping, at: checked) }
         deferredReason = "未延后"
         snapshot.activity.state = "有本机调用进行中"
         snapshot.activity.active = ["执行命令": 1]
@@ -7318,10 +7652,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         let uiNow = Date()
         snapshot.activity.steps = [ActivityStep(id: "ui-real-success", tool: "read_file", detail: "读取文件", startedAt: uiNow.addingTimeInterval(-20), startedUptime: ProcessInfo.processInfo.systemUptime - 20, duration: 0.2, finished: true)]
         snapshot.channelState = "通道状态未知"; snapshot.channelChecked = uiNow; snapshot.channelDisconnectedAt = nil; snapshot.channelResolvedAt = nil
-        snapshot.channelDetail = "自动连接检查暂不可用"
+        snapshot.channelDetail = "MCP 网络请求未完成"
         render()
-        verify(compactLabels[0].stringValue == "通道正常" && compactLabels[0].toolTip?.contains("实际工具调用成功") == true && compactLabels[0].toolTip?.contains("自动连接检查暂不可用") == true,
-               "Compact channel row must show recent real success and its time despite an unknown unsupported probe")
+        verify(compactLabels[0].stringValue == "通道正常" && compactLabels[0].toolTip?.contains("实际工具调用成功") == true,
+               "Compact channel row must keep recent success after an unknown probe result")
         snapshot.channelState = "通道不可用"
         snapshot.channelChecked = uiNow.addingTimeInterval(-30)
         snapshot.channelDisconnectedAt = uiNow.addingTimeInterval(-30)
@@ -7685,9 +8019,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         let unavailableSample: [String: Any] = ["jsonrpc": "2.0", "id": "ui-unavailable", "result": ["isError": true, "content": [["type": "text", "text": "Tool ping not found"]]]]
         MCPChannelProbe.recordUnsupportedResult(MCPChannelProbe.classify(try! JSONSerialization.data(withJSONObject: unavailableSample), id: "ui-unavailable", deviceID: "00000000-0000-4000-8000-000000000001"))
         _ = channelIncident.observe(.channelDisruption, at: Date())
-        verify(channelIncidentHandling().contains(MCPChannelProbe.unsupportedMessage), "Unsupported checks must explain that incident rechecks are paused")
+        verify(channelIncidentHandling().contains("云端主动探测已关闭"), "A preview with probing OFF must explain the permission block")
         showPanel(page: 3); renderPanel()
-        verify(panelProbeBudget?.stringValue == MCPChannelProbe.unsupportedMessage, "Probe settings must not promise another unsupported check")
+        verify(panelProbeBudget?.stringValue.contains(ChannelProbeMethod.fallbackDetail) == true &&
+               panelManualCheck?.title == "手动 只读 list_sessions（1次）" && panelManualCheck?.isEnabled == false,
+               "Settings must show the fallback method and keep preview actions disabled")
         print("CommanderGuard UI check passed")
     }
 }

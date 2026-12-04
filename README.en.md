@@ -59,7 +59,7 @@ This project is for macOS users who already use [Remote Desktop Commander](https
 
 ```mermaid
 flowchart LR
-    DEV["Device registration<br/>device.json"] -->|"does not prove channel"| CH["Message channel layer<br/>Structured history / optional ping"]
+    DEV["Device registration<br/>device.json"] -->|"does not prove channel"| CH["Message channel layer<br/>Structured history / optional active check"]
     CH -->|"does not prove execution"| TOOL["Local tool execution layer<br/>Local logs / tool-history"]
     TOOL -->|"does not prove full reply"| CHAT["ChatGPT observation layer<br/>Desktop App stream & resume logs"]
     CH -.->|"3 explicit disconnects + idle + cooldown"| REC["Automatic recovery / one-time consent restart"]
@@ -68,7 +68,7 @@ flowchart LR
 | Feature | What you can see or do |
 |---|---|
 | **Live status** | Menu bar icon and text show channel status; the panel tracks the message channel, tool execution, and ChatGPT answer state separately |
-| **Optional active probes** | OFF by default; choose a device `ping` every 5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours; all entry points share that interval |
+| **Optional active probes** | OFF by default; choose a check every 5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours. If `ping` is unsupported, Guard uses event-driven, read-only `list_sessions` under the same shared interval |
 | **Automatic recovery** | After repeated explicit disconnects, checks tasks, logs, processes, and cooldown before deciding whether to restart the managed Commander service |
 | **One-time restart** | Review interruption impact and authorize one restart of the managed service; recurring settings remain unchanged |
 | **Activity records** | Up to 100 recent local calls, with search, filters, redacted details, and anonymous session attribution when reliable upstream metadata exists |
@@ -113,7 +113,7 @@ Open `build/CommanderGuard.app` in Finder after the build completes. Click its m
 
 ### 3. Decide whether to enable active probes
 
-By default, Guard observes local logs, real calls, and device registration without sending MCP tool probes. To test device responsiveness, open Settings, enable active probes, and click “手动 ping（1次）” (one manual ping). A device ping does not prove local tool execution works.
+By default, Guard observes local logs, real calls, and device registration without sending MCP tool probes. To test device responsiveness, open Settings, enable active probes, and click “手动 ping（1次）” (one manual ping). In fallback mode the button reads “手动 只读 list_sessions（1次）” (one manual read-only session list). Each click submits at most one check under the same switch and shared interval.
 
 Choose **5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours** under “探测频率” (probe interval; default is 1 hour — use 15 minutes for regular active checks, 1 hour for light ongoing observation, and 5 minutes for temporary diagnosis). Automatic, manual, command-line, and post-recovery probes all share the selected minimum interval since the last submitted request.
 
@@ -121,8 +121,8 @@ Choose **5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours** under “探测频�
 <summary>Estimated probe cadence, shared interval, and pause boundaries</summary>
 
 - Failed and timed-out requests also start that wait and do not trigger rapid retries. Relaunches, toggles, and interval changes retain the last request time; changing the interval does not itself submit a request.
-- This replaces the fixed six-attempt daily cap. Continuous probing at one fixed interval permits about 288, 144, 96, 48, 24, 12, 8, or 4 requests per day; the panel shows this estimate and the next allowed time (not a count of actual calls in the previous 24 hours).
-- Desktop Commander has not published a device-ping billing exemption; earlier comparisons observed no usage increase during those specific windows. Usage-account reads are separate from MCP tool probes and do not consume this interval.
+- This replaces the fixed six-attempt daily cap. Continuous probing at one fixed interval permits about 288, 144, 96, 48, 24, 12, 8, or 4 requests per day; the panel shows this estimate and the next allowed time. Event-driven fallback skips periods with recent health evidence.
+- Both device `ping` and read-only `list_sessions` may consume quota. Earlier comparisons observed no usage increase during those specific windows. Usage-account reads are separate from MCP tool probes and do not consume this interval.
 - OFF blocks new `tools/call` requests and pauses automatic recovery; submitted requests cannot be recalled. A corrupt ledger, backwards clock, or failed safe write also blocks probes. Logs, device-registration reads, ChatGPT observation, usage sync, and idle-sleep prevention continue. An unconfirmed state is not evidence of health or idleness.
 
 </details>
@@ -156,7 +156,7 @@ The compact menu bar overview shows the three status layers, local activity, and
 | **概览 (Overview)** | The conclusion and next step; separate channel, tool, and ChatGPT evidence with times; local activity, recovery deferral reason, and a usage summary (expand “查看证据与限制” for full diagnosis) |
 | **操作记录 (Activity)** | Time, action, and result; duration and anonymous session attribution appear in the selected detail, retaining stable session colors. `ping` is hidden by default; older records with unknown times expand separately; includes search, filters, and independent detail scrolling |
 | **故障与恢复 (Incidents and recovery)** | Diagnosis and guidance first, then incident and recovery evidence; local recovery follows the explanation and retains impact checks and per-attempt confirmation |
-| **设置 (Settings)** | Grouped switches show probe permission, automatic recovery permission and effective state, and keep-awake status. “更多选项” (More options) contains the probe interval and manual ping. “账户与同步” (Account & Sync) contains connect/sign-in, refresh/finish sign-in, pause, and auto-sync interval controls, plus usage and the last successful sync time |
+| **设置 (Settings)** | Grouped switches show probe permission, automatic recovery permission and effective state, and keep-awake status. “更多选项” (More options) contains the probe interval and the one-time manual check. “账户与同步” (Account & Sync) contains connect/sign-in, refresh/finish sign-in, pause, and auto-sync interval controls, plus usage and the last successful sync time |
 
 Routine status refreshes preserve the current page and selected record. Text reflows as you narrow the window, and you can scroll to content at the bottom of the page.
 
@@ -164,8 +164,8 @@ Routine status refreshes preserve the current page and selected record. Text ref
 <summary>Channel evidence rules, unsupported-ping fallback, and toggle semantics</summary>
 
 - **Recent tool receipts**: Guard observes both explicit execution successes from the legacy local activity log and recent remote-tool receipts in Desktop Commander's structured history. A verified receipt within 120 seconds can show “通道正常” (channel normal), with its source and time. A tool receipt does not establish that a background process or the original ChatGPT task completed.
-- **Precedence and unconfirmed state**: An inconclusive connection check does not override that recent success, but a newer explicit disconnect, a stopped service, and active incidents still take precedence. Without valid success evidence, “通道待确认” (channel awaiting confirmation) does not mean the device is disconnected. Successful `ping` checks retain their own short validity window; stale checks remain historical evidence only. Waiting for the next check is not a new failure.
-- **Unsupported `ping` fallback**: If the service explicitly rejects `ping` as unsupported, Guard stops repeating that check for the current run and shows “自动连接检查暂不可用” (automatic connection checking temporarily unavailable) in the details while continuing to observe real calls. Relaunching Guard allows support to be checked again. Saved active-probe permission and interval remain unchanged; Guard does not automatically substitute another potentially metered tool. Channel evidence does not replace idle checks, confirm a service restart, or establish that the original answer fully recovered.
+- **Precedence and unconfirmed state**: An inconclusive connection check does not override that recent success, but a newer explicit disconnect, a stopped service, and active incidents still take precedence. Without valid success evidence, “通道待确认” (channel awaiting confirmation) does not mean the device is disconnected. Successful active checks retain their own short validity window; stale checks remain historical evidence only. Waiting for the next check is not a new failure.
+- **Unsupported `ping` fallback**: When the cloud explicitly returns `Tool ping not found`, Guard switches to event-driven, read-only `list_sessions` for the current run. An active channel incident or abnormal, offline, or stale device registration can trigger a check within the active-probe switch and selected interval. Guard skips automatic fallback after a real business tool succeeds within the last 120 seconds, or when registration is online with no active incident. Relaunching Guard allows it to check `ping` support again. The fallback reads at most 32 KiB and discards the session payload, keeping only a fixed result category and device attribution.
 - **Permission vs. effective state**: A toggle records your permission; its adjacent status explains whether Guard can act now. Automatic recovery can be enabled yet paused because incomplete logs prevent Guard from proving the host is idle. No observed operation is different from confirmed idle. ChatGPT connection recovery is shown separately from the completeness of the original answer.
 
 </details>
@@ -194,17 +194,17 @@ This shows Desktop Commander cloud tool calls usage, separate from your ChatGPT 
 
 ### The console says online, but tools fail
 
-- An online console entry generally reflects registration or a heartbeat; inspect local errors and recent real calls first. If needed, enable active probes and send one manual ping within the selected interval (the device answers `ping` directly without running a local tool).
-- Tool execution uses either explicit local execution successes or verified remote-tool receipts from structured history; evidence older than 120 seconds is marked stale, and Guard no longer sends automatic `list_sessions` calls. For a deliberate tool-execution check, use `--probe-tool` below (obeys the same switch and interval, may consume quota, discards the response body, and does not itself trigger a restart).
+- An online console entry generally reflects registration or a heartbeat; inspect local errors and recent real calls first. If needed, enable active probes and use the one-time manual check within the selected interval. The device answers `ping` directly. Read-only `list_sessions` uses the local tool path.
+- Tool execution uses either explicit local execution successes or verified remote-tool receipts from structured history; evidence older than 120 seconds is marked stale. Automatic `list_sessions` is reserved for event-driven channel confirmation. For a deliberate tool-execution check, use `--probe-tool` below (obeys the same switch and interval, may consume quota, discards the response body, and does not itself trigger a restart).
 
 ### Guard cannot safely confirm that the device is idle
 
-- “本机日志覆盖有缺口，无法安全确认空闲” means Guard cannot see the complete call history (logs rotated, truncated, lost, failed to read, or not yet fully read), so recovery is deferred because a task may still be running.
+- After a missing startup marker, truncation, or rotation, Guard can establish idle using the four checks below. Automatic recovery waits if the log is unreadable, catching up, or has an unfinished line.
 - After verifying that the managed service PID changed and the old process exited, Guard rebuilds the call timeline from the new service's startup record and checks idleness only after reading the new service's call records. The warning alone establishes neither a disconnect nor task completion.
 
 ### Cloud Realtime connection pool error
 
-- “云端实时服务连接池异常” means Guard observed `IncreaseConnectionPool` in the logs. This suppresses local automatic restarts for five minutes after the latest capacity event (new capacity events renew the window; ordinary disconnect checks do not). After five quiet minutes, history remains visible and later failures are treated as channel disruptions. Rechecks obey the selected probe interval; incident backoff cannot bypass it, and turning active probes OFF pauses rechecks.
+- “云端实时服务连接池异常” means Guard observed `IncreaseConnectionPool` in the logs. This suppresses local automatic restarts for five minutes after the latest capacity event (new capacity events renew the window; ordinary disconnect checks do not). After five quiet minutes, history remains visible and later failures are treated as channel disruptions. Rechecks obey the selected probe interval; incident backoff cannot bypass it, and turning active probes OFF pauses rechecks. The automatic `list_sessions` fallback also pauses while capacity suppression is active.
 - Assess current state using the latest check result and timestamp. Guard records the incident and rechecks, but cannot expand or repair the cloud connection pool. See [Realtime Error Codes](https://supabase.com/docs/guides/realtime/error_codes) and [Realtime Settings](https://supabase.com/docs/guides/realtime/settings).
 
 ### ChatGPT shows “Connection interrupted” or “Message delivery timed out”
@@ -226,14 +226,16 @@ Choose **“恢复与重启…”** (Recovery and restart) in the compact overvi
 
 Both **active probes** and **automatic recovery** must be enabled, and the probe ledger must be readable and safely writable. Turning probes OFF preserves the saved recovery permission but pauses new recovery attempts; the panel explains why.
 
-- **Trigger**: Automatic probes must accumulate **three** explicit “device has no live connection” results before recovery is evaluated (longer intervals delay this; unknown results between them do not clear that evidence, while a confirmed healthy `ping` does). Commander still handles its own heartbeat and reconnection.
+- **Trigger**: Automatic probes must accumulate **three** explicit “device has no live connection” results before recovery is evaluated (longer intervals delay this; unknown results between them do not clear that evidence, while a confirmed healthy `ping` or read-only `list_sessions` does). Commander still handles its own heartbeat and reconnection.
 - **Four safety checks** (unattended automatic recovery only; one-time manual consent does not change them):
-  1. Local calls have ended, with complete, readable log coverage.
-  2. The Commander process tree matches the expected layout and has no extra child processes.
-  3. The cloud has no pending or running calls.
-  4. The five-minute cooldown since the previous recovery attempt has elapsed.
+  1. The local call log is readable and caught up, with no unfinished lines or active calls. A complete log confirms idle from the service startup marker. With a missing marker or a coverage gap from truncation, rotation, or another interruption, the local log must be quiet for at least 300 seconds.
+  2. The quiet-period path also requires readable, fully processed structured tool history. The latest record must be at least 300 seconds old. An empty file counts as no recent record.
+  3. The cloud query explicitly confirms that there are no pending or executing calls. Guard immediately schedules a fresh read of the local log and structured history before rechecking the recovery conditions. The cloud result expires after 3 seconds.
+  4. The service has exactly one MCP child and at most one `caffeinate` bound to the service PID. Its process group has no outside peers.
+
+  The five-minute recovery cooldown and cloud capacity suppression still apply. The panel and the recovery records in `status.json` distinguish “idle confirmed by complete logs” from “idle confirmed by multiple sources after a quiet period.”
 - **Does not trigger a restart**: Timeouts, expired authentication, unrecognized responses, failed tool probes, and cloud capacity errors; Guard does not unconditionally start a stopped service, repair the cloud, or sign you in again.
-- **Post-restart verification**: Waits for the selected probe interval while showing recovery as unconfirmed; success is reported only after the service PID changes and the new service responds to `ping` (this does not establish that the original business task continued or finished). These checks cannot cover every independently running background task; turn off automatic recovery when you need manual control.
+- **Post-restart verification**: Waits for the selected probe interval while showing recovery as unconfirmed; success is reported only after the service PID changes and the new service passes an active channel check (this does not establish that the original business task continued or finished). These checks cannot cover every independently running background task; turn off automatic recovery when you need manual control.
 
 ### Prevent idle sleep
 
