@@ -98,6 +98,7 @@ final class HeadlessQuotaBrowser {
     private var browser: PipeBrowser?
     private var browserLockFD: Int32 = -1
     private var browserReuseCount = 0
+    private var openingLogin = false
     private var loginProcess: Process?
     private var loginLockFD: Int32 = -1
     private var sawLoginWindow = false
@@ -110,7 +111,7 @@ final class HeadlessQuotaBrowser {
 
     func read(chromeExecutable: URL, completion: @escaping (Outcome) -> Void) {
         stateLock.lock()
-        if loginProcess != nil {
+        if openingLogin || loginProcess != nil {
             stateLock.unlock(); DispatchQueue.main.async { completion(.loginOpen) }; return
         }
         if reading {
@@ -197,12 +198,20 @@ final class HeadlessQuotaBrowser {
 
     /// Explicit user action only. Returns false when the dedicated login browser is already open.
     @discardableResult func openLogin(chromeExecutable: URL) throws -> Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if loginProcess != nil { return false }
-        guard !reading else { throw Failure.busy }
+        try openLogin { (try Self.validateExecutable(chromeExecutable), try Self.prepareProfile()) }
+    }
+    private func openLogin(prepareLaunch: () throws -> (executable: URL, profile: URL)) throws -> Bool {
+        stateLock.lock()
+        if openingLogin || loginProcess != nil { stateLock.unlock(); return false }
+        guard !reading else { stateLock.unlock(); throw Failure.busy }
+        // Reserve the login before draining a worker that may need stateLock.
+        openingLogin = true
+        stateLock.unlock()
         finishBrowserBeforeLogin()
-        let executable = try Self.validateExecutable(chromeExecutable)
-        let profile = try Self.prepareProfile()
+
+        stateLock.lock()
+        defer { openingLogin = false; stateLock.unlock() }
+        let (executable, profile) = try prepareLaunch()
         let fd = try Self.acquireProfile(profile)
         var keepLock = false
         defer { if !keepLock { flock(fd, LOCK_UN); close(fd) } }
@@ -221,11 +230,11 @@ final class HeadlessQuotaBrowser {
                 self.loginProcess = nil
                 self.sawLoginWindow = false
                 self.missingLoginWindowSamples = 0
-                DispatchQueue.main.async { [weak self] in self?.onLoginClosed?() }
                 if self.loginLockFD >= 0 {
                     Self.clearExitedOwnedBrowserLock(profile, pid: owned.processIdentifier)
                     flock(self.loginLockFD, LOCK_UN); close(self.loginLockFD); self.loginLockFD = -1
                 }
+                DispatchQueue.main.async { [weak self] in self?.onLoginClosed?() }
             }
         }
         // Store readiness before launch, so a marker failure cannot leave an untracked browser.
@@ -680,13 +689,55 @@ final class HeadlessQuotaBrowser {
         do { try validateDirectory(publicDirectory, privateMode: true); preconditionFailure("public profile accepted") } catch Failure.profile {}
         let login = HeadlessQuotaBrowser()
         precondition(!login.hasOwnedLogin && !login.finishOwnedLogin())
-        let ownedLogin = Process(); ownedLogin.executableURL = URL(fileURLWithPath: "/bin/sleep"); ownedLogin.arguments = ["30"]
-        try ownedLogin.run()
-        login.loginProcess = ownedLogin
-        precondition(login.hasOwnedLogin && login.finishOwnedLogin())
-        ownedLogin.waitUntilExit(); login.loginProcess = nil
-        precondition(!login.hasOwnedLogin && !login.finishOwnedLogin())
+        do { _ = try login.openLogin { throw Failure.unavailable }; preconditionFailure("invalid launch accepted") }
+        catch Failure.unavailable {}
+        login.browserLockFD = try acquireProfile(scratch)
+        var loginClosed = false
+        login.onLoginClosed = {
+            let released = try! acquireProfile(scratch)
+            defer { flock(released, LOCK_UN); close(released) }
+            try! ensureNoBrowserLock(scratch)
+            loginClosed = true
+        }
+        let allowWorker = DispatchSemaphore(value: 0)
+        let loginStarted = DispatchSemaphore(value: 0)
+        login.worker.async {
+            precondition(allowWorker.wait(timeout: .now() + 5) == .success, "Login did not reserve its state")
+            _ = login.isCancelled() // The worker must be able to acquire stateLock while login waits for it.
+        }
+        DispatchQueue.global().async {
+            precondition(try! login.openLogin { (fakeChrome, scratch) })
+            loginStarted.signal()
+        }
+        let reserveDeadline = ProcessInfo.processInfo.systemUptime + 5
+        var reserved = false
+        while !reserved && ProcessInfo.processInfo.systemUptime < reserveDeadline {
+            if login.stateLock.try() {
+                reserved = login.openingLogin
+                login.stateLock.unlock()
+            }
+            if !reserved { Thread.sleep(forTimeInterval: 0.001) }
+        }
+        precondition(reserved, "Login must reserve its state without holding stateLock across worker.sync")
+        let duplicateOpened = try login.openLogin { preconditionFailure("Duplicate login was allowed during startup") }
+        precondition(!duplicateOpened)
+        var readSawLogin = false
+        login.read(chromeExecutable: fakeChrome) { result in
+            if case .loginOpen = result { readSawLogin = true }
+            else { preconditionFailure("Quota read raced with login startup") }
+        }
+        allowWorker.signal()
+        precondition(loginStarted.wait(timeout: .now() + 5) == .success, "openLogin deadlocked with its worker")
+        defer { _ = login.finishOwnedLogin() }
         let browserLock = scratch.appendingPathComponent("SingletonLock")
+        let ownedLogin = login.stateLock.withLock { login.loginProcess! }
+        guard symlink("owned-host-\(ownedLogin.processIdentifier)", browserLock.path) == 0 else { throw Failure.profile }
+        precondition(login.hasOwnedLogin && login.finishOwnedLogin())
+        let closeDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while !loginClosed && ProcessInfo.processInfo.systemUptime < closeDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(readSawLogin && loginClosed && !login.hasOwnedLogin && !login.finishOwnedLogin())
         let localHost = ProcessInfo.processInfo.hostName
         let child = Process(); child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
         try child.run(); child.waitUntilExit()
@@ -825,7 +876,7 @@ struct ToolHistorySummary {
 }
 
 func activityStepRows(_ steps: [ActivityStep], uptime: TimeInterval) -> [String] {
-    let clock = DateFormatter(); clock.dateFormat = "HH:mm:ss"
+    let clock = displayDateFormatter("HH:mm:ss")
     return steps.map { step in
         let symbol = step.historical && step.finished ? (step.failed ? "!" : "✓") : (step.uncertain ? "?" : (step.failed ? "!" : (step.finished || step.duration != nil ? "✓" : "●")))
         let duration = step.historical ? (step.finished ? "已返回 · 耗时未知" : "开始时间未知 · 状态未确认") : (step.uncertain ? "未确认" : (step.duration == nil ? "进行中 \(barCallClock(step, uptime: uptime))" : barCallClock(step, uptime: uptime)))
@@ -1038,8 +1089,7 @@ func chatMonitorSummary(events: [ChatMonitorEvidence], timelineCoverage: String)
     }
     let stamp: (String) -> String = { raw in
         guard let parsed = ISO8601DateFormatter.parse(raw) else { return "时间未知" }
-        let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "MM-dd HH:mm:ss"
-        return f.string(from: parsed)
+        return displayDateFormatter("MM-dd HH:mm:ss", locale: "zh_CN").string(from: parsed)
     }
     let issueEvents = events.filter {
         $0.kind == "chatgpt_completion_transport_recovery_started" ||
@@ -1213,8 +1263,8 @@ func appEventLabel(_ event: TimelineEvent) -> String {
 
 func conversationLabelNote(_ verifiedAt: String?) -> String {
     guard let verifiedAt else { return "会话名称未核对；Commander 调用归属未确认。" }
-    let localTime = ISO8601DateFormatter.parse(verifiedAt).map { date -> String in
-        let formatter = DateFormatter(); formatter.dateFormat = "MM-dd HH:mm"; return formatter.string(from: date)
+    let localTime = ISO8601DateFormatter.parse(verifiedAt).map { date in
+        displayDateFormatter("MM-dd HH:mm").string(from: date)
     } ?? "未知"
     return "会话名录核对于 \(localTime)；Commander 调用归属未确认。"
 }
@@ -1251,6 +1301,7 @@ func appRecoveryFailure(_ fields: String) -> String? {
 /// Passively tails only anchored Commander records and fixed ChatGPT App events.
 final class TimelineReader {
     private struct Cursor { var offset: UInt64; var inode: UInt64? }
+    private enum TailProgress { case current, catchingUp, missing }
     private let appRoot: URL
     private let commanderLog: URL
     private let commanderErrorLog: URL?
@@ -1260,7 +1311,8 @@ final class TimelineReader {
     private var partial: [String: Data] = [:]
     private var discarding: [String: Bool] = [:]
     private var coverageGap = false
-    private var appLogsMissing = true
+    private var appLogs: [URL] = []
+    private var nextAppLogScan: TimeInterval = 0
     private var initialPollComplete = false
     private var events: [TimelineEvent] = []
     private var pending: [TimelineEvent] = []
@@ -1282,9 +1334,7 @@ final class TimelineReader {
 
     var summary: TimelineSummary { TimelineSummary(coverage: coverage, events: Array(events.suffix(12)), history: Array(events.suffix(500)), commanderErrors: commanderErrors, latestAppEvent: latestAppEvent, latestAppIssue: latestAppIssue, conversationLabelsVerifiedAt: conversationLabels.verifiedAt) }
 
-    func poll(now: Date = Date()) {
-        var found = false
-        let manager = FileManager.default
+    private func discoverAppLogs(_ manager: FileManager) -> [URL] {
         let years = (try? manager.contentsOfDirectory(at: appRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         var dates: [URL] = []
         for year in years {
@@ -1299,32 +1349,50 @@ final class TimelineReader {
                 appFiles.append((file, (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast))
             }
         }
-        let logs = appFiles.sorted { $0.modified > $1.modified }.prefix(8).map { $0.url }
-        appLogsMissing = logs.isEmpty
-        if !logs.isEmpty { found = true }
-        for url in logs { tail(url, source: "chatgpt_app", now: now) }
+        return appFiles.sorted { $0.modified > $1.modified }.prefix(8).map(\.url)
+    }
+
+    func poll(now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let manager = FileManager.default
+        if appLogs.isEmpty || uptime >= nextAppLogScan {
+            appLogs = discoverAppLogs(manager)
+            nextAppLogScan = uptime + 10
+        }
+        var catchingUp = false
+        appLogs.removeAll { url in
+            switch tail(url, source: "chatgpt_app", now: now) {
+            case .current: return false
+            case .catchingUp: catchingUp = true; return false
+            case .missing: return true
+            }
+        }
+        var found = !appLogs.isEmpty
         let commanderMissing = !manager.fileExists(atPath: commanderLog.path)
         if !commanderMissing { found = true; tail(commanderLog, source: "commander", now: now) }
         if let commanderErrorLog, manager.fileExists(atPath: commanderErrorLog.path) { found = true; tail(commanderErrorLog, source: "commander_stderr", now: now) }
-        let activePaths = Set(logs.map { $0.path } + [commanderLog.path] + (commanderErrorLog.map { [$0.path] } ?? []))
+        let activePaths = Set(appLogs.map { $0.path } + [commanderLog.path] + (commanderErrorLog.map { [$0.path] } ?? []))
         cursors = cursors.filter { activePaths.contains($0.key) }; partial = partial.filter { activePaths.contains($0.key) }; discarding = discarding.filter { activePaths.contains($0.key) }
         if !found { coverage = "日志缺失 · Commander 调用归属未确认" }
-        else if appLogsMissing { coverage = "App 日志缺失 · Commander 调用归属未确认" }
+        else if appLogs.isEmpty { coverage = "App 日志缺失 · Commander 调用归属未确认" }
         else if commanderMissing { coverage = "Commander stdout 日志缺失 · Commander 调用归属未确认" }
         else if let commanderErrorLog, !manager.fileExists(atPath: commanderErrorLog.path) { coverage = "Commander 错误日志缺失 · 调用归属未确认" }
         else if !coverageGap {
-            let catchingUp = logs.contains { url in
-                guard let size = (try? manager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value, let cursor = cursors[url.path] else { return true }
-                return size > cursor.offset
-            }
             coverage = catchingUp ? "App 日志追赶中 · Commander 调用归属未确认" : "已覆盖当前日志 · Commander 调用归属未确认"
         }
         initialPollComplete = true
         saveIfNeeded()
     }
 
-    private func tail(_ url: URL, source: String, now: Date) {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path), let size = attributes[.size] as? UInt64 else { coverageGap = true; coverage = "日志不可读 · 覆盖有缺口"; return }
+    @discardableResult private func tail(_ url: URL, source: String, now: Date) -> TailProgress {
+        let attributes: [FileAttributeKey: Any]
+        do { attributes = try FileManager.default.attributesOfItem(atPath: url.path) }
+        catch let error as NSError {
+            // A cached path can disappear during normal log rotation.
+            if source == "chatgpt_app", error.domain == NSCocoaErrorDomain,
+               error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError { return .missing }
+            coverageGap = true; coverage = "日志不可读 · 覆盖有缺口"; return .current
+        }
+        guard let size = attributes[.size] as? UInt64 else { coverageGap = true; coverage = "日志不可读 · 覆盖有缺口"; return .current }
         let key = url.path
         let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
         var cursor = cursors[key]
@@ -1333,18 +1401,19 @@ final class TimelineReader {
             if initialPollComplete && offset > 0 { coverageGap = true; coverage = "新日志路径跳过了旧记录 · 覆盖有缺口" }
             cursor = Cursor(offset: offset, inode: inode); cursors[key] = cursor; partial[key] = Data()
             discarding[key] = source == "chatgpt_app" && offset > 0
-            if offset == size { return }
+            if offset == size { return .current }
         }
-        if cursor!.inode != inode || size < cursor!.offset { coverageGap = true; coverage = "日志轮换或截断 · 覆盖有缺口"; cursors[key] = Cursor(offset: size, inode: inode); partial[key] = Data(); discarding[key] = false; return }
-        guard size > cursor!.offset else { return }
+        if cursor!.inode != inode || size < cursor!.offset { coverageGap = true; coverage = "日志轮换或截断 · 覆盖有缺口"; cursors[key] = Cursor(offset: size, inode: inode); partial[key] = Data(); discarding[key] = false; return .current }
+        guard size > cursor!.offset else { return .current }
         let count = Int(min(UInt64(maxRead), size - cursor!.offset))
-        guard let handle = try? FileHandle(forReadingFrom: url) else { coverageGap = true; coverage = "日志不可读 · 覆盖有缺口"; return }
-        do { try handle.seek(toOffset: cursor!.offset) } catch { try? handle.close(); coverageGap = true; coverage = "日志读取失败 · 覆盖有缺口"; return }
-        guard let data = try? handle.read(upToCount: count) else { try? handle.close(); coverageGap = true; coverage = "日志读取失败 · 覆盖有缺口"; return }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { coverageGap = true; coverage = "日志不可读 · 覆盖有缺口"; return .current }
+        do { try handle.seek(toOffset: cursor!.offset) } catch { try? handle.close(); coverageGap = true; coverage = "日志读取失败 · 覆盖有缺口"; return .current }
+        guard let data = try? handle.read(upToCount: count) else { try? handle.close(); coverageGap = true; coverage = "日志读取失败 · 覆盖有缺口"; return .current }
         try? handle.close()
-        guard !data.isEmpty else { coverageGap = true; coverage = "日志读取失败 · 覆盖有缺口"; return }
+        guard !data.isEmpty else { coverageGap = true; coverage = "日志读取失败 · 覆盖有缺口"; return .current }
         cursor!.offset += UInt64(data.count); cursors[key] = cursor
         consume(data, key: key, source: source, now: now)
+        return size > cursor!.offset ? .catchingUp : .current
     }
 
     private func consume(_ data: Data, key: String, source: String, now: Date) {
@@ -1630,9 +1699,8 @@ func channelEvidenceDetail(_ snapshot: Snapshot, now: Date) -> String {
 
 func displayEvidenceTime(_ date: Date?, now: Date = Date()) -> String {
     guard let date else { return "时间未知" }
-    let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN")
-    formatter.dateFormat = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm:ss" : "yyyy-MM-dd HH:mm:ss"
-    let stamp = formatter.string(from: date)
+    let format = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm:ss" : "yyyy-MM-dd HH:mm:ss"
+    let stamp = displayDateFormatter(format, locale: "zh_CN").string(from: date)
     let age = now.timeIntervalSince(date)
     guard age >= 0 else { return stamp }
     let seconds = Int(age)
@@ -2899,7 +2967,7 @@ func reserveManualVerification(_ ledger: inout ChannelRecoveryLedger, matching r
     return true
 }
 
-func prominentStamp(_ date: Date?) -> String { date.map { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f.string(from: $0) } ?? "暂无" }
+func prominentStamp(_ date: Date?) -> String { date.map { displayDateFormatter("yyyy-MM-dd HH:mm:ss").string(from: $0) } ?? "暂无" }
 
 /// Shared by every Guard tools/call path, including command-line and recovery probes.
 /// Reserve before submission: failures/timeouts still consume a slot; denied requests do not.
@@ -3067,6 +3135,15 @@ final class ActiveProbeBudget {
     }
 }
 
+private func makeMCPProbeSession(delegate: URLSessionDelegate) -> URLSession {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = 8
+    configuration.timeoutIntervalForResource = 10
+    let delegateQueue = OperationQueue()
+    delegateQueue.maxConcurrentOperationCount = 1
+    return URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
+}
+
 /// Makes one bounded, read-only MCP ping. Credentials are loaded for each request and never surfaced.
 final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
     private static let endpoint = URL(string: "https://mcp.desktopcommander.app/mcp")!
@@ -3110,9 +3187,7 @@ final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("2024-11-05", forHTTPHeaderField: "MCP-Protocol-Version")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 8; configuration.timeoutIntervalForResource = 10
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: OperationQueue())
+        session = makeMCPProbeSession(delegate: self)
         if let reason = budget.submit(allowWhenDisabled: allowWhenDisabled, { self.submitted = true; self.session.dataTask(with: request).resume() }) { finish(.unknown(reason)) }
     }
 
@@ -3236,9 +3311,7 @@ final class MCPToolExecutionProbe: NSObject, URLSessionDataDelegate, URLSessionT
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("2024-11-05", forHTTPHeaderField: "MCP-Protocol-Version")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 8; configuration.timeoutIntervalForResource = 10
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: OperationQueue())
+        session = makeMCPProbeSession(delegate: self)
         if let reason = budget.submit(allowWhenDisabled: allowWhenDisabled, { self.submitted = true; self.session.dataTask(with: request).resume() }) { finish(.unknown(reason)) }
     }
 
@@ -3439,15 +3512,44 @@ struct RestartImpact {
     var identity: String { "\(servicePID)|\(started)|\(fingerprint)" }
 }
 
+private func threadFormatter<T: Formatter>(_ name: String, make: () -> T) -> T {
+    let dictionary = Thread.current.threadDictionary
+    let key = "CommanderGuard.formatter.\(name)"
+    if let cached = dictionary[key] as? T { return cached }
+    let formatter = make()
+    dictionary[key] = formatter
+    return formatter
+}
+
+private func displayDateFormatter(_ format: String, locale: String? = nil) -> DateFormatter {
+    threadFormatter("display.\(locale ?? "current").\(format)") {
+        let formatter = DateFormatter()
+        formatter.locale = locale.map { Locale(identifier: $0) } ?? .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        return formatter
+    }
+}
+
 extension ISO8601DateFormatter {
-    static let flex: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
-    }()
-    static let httpDate: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(secondsFromGMT: 0); f.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"; return f
-    }()
+    static var flex: ISO8601DateFormatter {
+        threadFormatter("iso.flex") {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }
+    }
+    static var httpDate: DateFormatter {
+        threadFormatter("http") {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"
+            return formatter
+        }
+    }
     static func parse(_ value: String) -> Date? { flex.date(from: value) ?? plain.date(from: value) }
-    static let plain = ISO8601DateFormatter()
+    static var plain: ISO8601DateFormatter { threadFormatter("iso.plain") { ISO8601DateFormatter() } }
 }
 
 private func selfTestSessionAttributionParser() {
@@ -3600,6 +3702,23 @@ private func selfTestActiveProbeBudget(dir: URL, now: Date) {
 }
 
 func selfTest() {
+    let preciseStamp = "2026-10-01T00:32:58.123Z"
+    let wholeSecondStamp = "2026-10-01T08:32:58+0800"
+    let httpStamp = "Thu, 01 Oct 2026 00:32:58 GMT"
+    DispatchQueue.concurrentPerform(iterations: 256) { _ in
+        let precise = ISO8601DateFormatter.parse(preciseStamp)!
+        let wholeSecond = ISO8601DateFormatter.parse(wholeSecondStamp)!
+        precondition(ISO8601DateFormatter.flex.string(from: precise) == preciseStamp)
+        precondition(abs(precise.timeIntervalSince(wholeSecond) - 0.123) < 0.001)
+        precondition(ISO8601DateFormatter.httpDate.date(from: httpStamp) == wholeSecond)
+        precondition(ISO8601DateFormatter.httpDate.string(from: wholeSecond) == httpStamp)
+    }
+    let probeDelegates: [URLSessionDelegate] = [MCPChannelProbe(), MCPToolExecutionProbe()]
+    for delegate in probeDelegates {
+        let session = makeMCPProbeSession(delegate: delegate)
+        precondition(session.delegateQueue.maxConcurrentOperationCount == 1, "MCP delegate callbacks must be serial")
+        session.invalidateAndCancel()
+    }
     let now = Date(timeIntervalSince1970: 2_000_000_000)
     var persistence = StatusPersistenceGate()
     precondition(persistence.shouldPersist(key: "healthy", criticalKey: "ok", now: now))
@@ -4290,6 +4409,31 @@ func selfTest() {
     timeline.poll(now: now.addingTimeInterval(2)); timeline.poll(now: now.addingTimeInterval(3))
     precondition(timeline.summary.events.suffix(3).map(\.event) == ["chatgpt_completion_transport_recovery_started", "chatgpt_pubsub_transport_opened", "chatgpt_pubsub_reconnect_scheduled"])
     precondition(timeline.summary.events.last?.sourceAt == sourceStamp)
+    let cacheRoot = dir.appendingPathComponent("cache-app-logs")
+    let cacheCommander = dir.appendingPathComponent("cache-commander.log")
+    try! Data().write(to: cacheCommander)
+    let cachedTimeline = TimelineReader(appRoot: cacheRoot, commanderLog: cacheCommander, commanderErrorLog: nil, journal: dir.appendingPathComponent("cache-timeline.jsonl"), conversationLabelsURL: labelCatalogURL)
+    cachedTimeline.poll(now: now, uptime: 100)
+    let cacheDay = cacheRoot.appendingPathComponent("2026/10/01", isDirectory: true)
+    try! FileManager.default.createDirectory(at: cacheDay, withIntermediateDirectories: true)
+    let cachedLog = cacheDay.appendingPathComponent("first.log")
+    try! Data("\(sourceStamp) info [electron-message-handler] chatgpt_pubsub_transport_opened\n".utf8).write(to: cachedLog)
+    cachedTimeline.poll(now: now, uptime: 101)
+    precondition(cachedTimeline.summary.events.count == 1, "Retry discovery on the next poll if the cache is empty")
+    let newLog = cacheDay.appendingPathComponent("new.log")
+    try! Data("2026-10-01T03:33:11.055Z info [electron-message-handler] chatgpt_pubsub_transport_opened\n".utf8).write(to: newLog)
+    let cachedHandle = try! FileHandle(forWritingTo: cachedLog)
+    try! cachedHandle.seekToEnd()
+    try! cachedHandle.write(contentsOf: Data("\(sourceStamp) warning [electron-message-handler] chatgpt_pubsub_transport_closed\n".utf8))
+    try! cachedHandle.close()
+    cachedTimeline.poll(now: now, uptime: 102)
+    cachedTimeline.poll(now: now, uptime: 110)
+    precondition(cachedTimeline.summary.events.map(\.event) == ["chatgpt_pubsub_transport_opened", "chatgpt_pubsub_transport_closed"], "Tail cached files without discovering new logs early")
+    cachedTimeline.poll(now: now, uptime: 111)
+    precondition(cachedTimeline.summary.events.last?.sourceAt == "2026-10-01T03:33:11.055Z", "Discover new logs at the 10-second boundary")
+    try! FileManager.default.removeItem(at: newLog)
+    cachedTimeline.poll(now: now, uptime: 112)
+    precondition(cachedTimeline.summary.coverage.contains("已覆盖当前日志"), "A retired cached path must not poison coverage of the remaining logs")
     let namedRoot = dir.appendingPathComponent("named-app-logs")
     let namedDay = namedRoot.appendingPathComponent("2026/10/01")
     try! FileManager.default.createDirectory(at: namedDay, withIntermediateDirectories: true)
@@ -4438,12 +4582,12 @@ func selfTest() {
     try! FileManager.default.createDirectory(at: freshRoot, withIntermediateDirectories: true)
     let freshCommander = dir.appendingPathComponent("fresh-commander.log"); try! Data().write(to: freshCommander)
     let freshReader = TimelineReader(appRoot: dir.appendingPathComponent("fresh-log"), commanderLog: freshCommander, commanderErrorLog: nil, journal: dir.appendingPathComponent("fresh-journal.jsonl"))
-    freshReader.poll(now: now)
+    freshReader.poll(now: now, uptime: 100)
     try! Data("\(issueTime) info [electron-message-handler] chatgpt_pubsub_transport_opened\n".utf8).write(to: freshRoot.appendingPathComponent("new.log"))
-    freshReader.poll(now: now)
+    freshReader.poll(now: now, uptime: 101)
     precondition(freshReader.summary.coverage.contains("已覆盖当前日志") && freshReader.summary.history.count == 1, "A new App log read from byte zero has no coverage gap")
     try! Data(repeating: 32, count: 2 * 1024 * 1024 + 1).write(to: freshRoot.appendingPathComponent("too-large.log"))
-    freshReader.poll(now: now)
+    freshReader.poll(now: now, uptime: 111)
     precondition(freshReader.summary.coverage.contains("覆盖有缺口"), "Skipping old bytes in a new path must still report a gap")
     precondition(Bundle.main.url(forResource: "BrandMark", withExtension: "pdf") != nil, "The brand vector must ship in the app bundle")
     let brandImage = GuardBrand.image(size: 18)
@@ -4739,8 +4883,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         rebuild()
         if previewMode {
             loadPreviewSnapshot()
+            if CommandLine.arguments.contains("--verify-ui") {
+                openPanel()
+                verifyPanelLayout(); exit(0)
+            }
             if CommandLine.arguments.contains("--preview-popover") { showOverviewPopover() } else { openPanel() }
-            if CommandLine.arguments.contains("--verify-ui") { verifyPanelLayout(); exit(0) }
             if CommandLine.arguments.contains("--preview-confirm") {
                 panelPage = 2; renderPanelPage()
                 DispatchQueue.main.async {
@@ -5512,7 +5659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         let incidentTooltip = activeIncident.map { "\n当前故障：\($0.title)\n处置：\(channelIncidentHandling(now: now))\n首次发现：\(prominentStamp(channelIncident.firstSeen)) · 最近发生：\(prominentStamp(channelIncident.lastSeen))" } ?? (channelIncident.recentCategory.map { "\n最近故障：\($0.title) · \(channelIncident.recoveredAt == nil ? "恢复未确认" : "已恢复 \(prominentStamp(channelIncident.recoveredAt))")" } ?? "")
         item.button?.toolTip = "\(connectionText)\n消息通道当前健康：\(channelLiveSummary) · \(displayPingResult(channelEvidenceDetail(snapshot, now: now)))\(incidentTooltip)\n工具执行：\(toolExecutionSummary(now: now)) · \(snapshot.toolExecutionDetail)\n\(returnedStep == nil ? "" : "本机调用已返回 · ")\(barAction)\(barDuration.map { " · 调用耗时 \($0)" } ?? "") · \(callStatus) · \(age)\n\(manualNotice.map { "手动检查：\(displayPingResult($0))\n" } ?? "")\(origin)"
         if !previewMode { writeStatus() }
-        renderCompactOverview()
+        if overviewPopover?.isShown == true || compactPreviewWindow?.isVisible == true { renderCompactOverview() }
         if panelWindow?.isVisible == true { renderPanel() }
     }
     private func recoveryAvailability() -> String {
@@ -6868,10 +7015,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     func numberOfRows(in tableView: NSTableView) -> Int { recordSteps.count }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { GuardRecordRowView() }
     private func recordTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm:ss" : "MM-dd\nHH:mm:ss"
-        return formatter.string(from: date)
+        let format = Calendar.current.isDateInToday(date) ? "HH:mm:ss" : "MM-dd\nHH:mm:ss"
+        return displayDateFormatter(format, locale: "en_US_POSIX").string(from: date)
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let step = recordSteps[row]
@@ -7388,6 +7533,14 @@ else if CommandLine.arguments.contains("--active-probe-status") {
     exit(status.error == nil ? 0 : 1)
 }
 else if CommandLine.arguments.contains("--preview-ui") {
+    // Verify the compact overview in a preview window even when macOS hides the status item.
+    if CommandLine.arguments.contains("--verify-ui"), !CommandLine.arguments.contains("--preview-popover") {
+        let executable = Bundle.main.executableURL?.path ?? CommandLine.arguments[0]
+        let arguments = (CommandLine.arguments + ["--preview-popover"]).map { strdup($0) } + [nil]
+        _ = execv(executable, arguments)
+        perror("CommanderGuard compact preview verification")
+        exit(2)
+    }
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     let delegate = AppDelegate(previewMode: true); app.delegate = delegate
