@@ -76,6 +76,8 @@ flowchart LR
 | **ChatGPT observation** | Reads local logs for some stream, resume, and update-connection events, separating current status from past incidents |
 | **Keep awake** | Can prevent idle system sleep while the Commander service is running |
 
+Guard tails known active ChatGPT logs every second and looks for new log files every 10 seconds. It looks for files on the first poll and on every poll while none are known.
+
 ## Quick start
 
 ### 1. Check the requirements
@@ -141,6 +143,8 @@ Once your setup matches that layout, run:
 
 The script builds the app, installs it to `~/Applications/CommanderGuard.app`, creates a desktop shortcut and login LaunchAgent, and restarts CommanderGuard. Before replacing the installed app, it sends TERM to CommanderGuard processes at that exact install path and waits up to 10 seconds; if one is still running, installation stops without overwriting the app. Preferences and the dedicated Chrome sign-in profile are preserved. Installation does not restart or modify Remote Desktop Commander. Once Guard starts, its recovery toggle and safety checks determine whether automatic recovery can run. The login LaunchAgent attempts to relaunch Guard after an unsuccessful exit; a normal quit does not trigger relaunch. The installer preserves an existing macOS disabled LaunchAgent override and opens Guard for the current session without silently re-enabling login startup.
 
+The installer validates the new login LaunchAgent configuration before replacing the file atomically. If validation fails, the existing configuration is preserved.
+
 </details>
 
 ## Everyday use
@@ -176,7 +180,7 @@ This shows Desktop Commander cloud tool calls usage, separate from your ChatGPT 
 <summary>Headless Chrome lifecycle, orphan lock cleanup, and data boundaries</summary>
 
 - **Session reuse and release**: Automatic syncing reuses one Guard-owned headless Chrome session and parks it on `about:blank` between reads (the process stays running and uses some memory). Switching to manual mode closes an idle session (or waits for an active read to finish); in manual mode, each refresh closes Chrome after the read. Pausing, signing in, quitting Guard, or a failed read also releases the session. macOS may add a Chrome recent-app entry on first launch; Guard does not clear existing entries or change global Dock settings. Only clicking Sign in opens the dedicated login window; automatic sync failures do not open one.
-- **Orphan lock cleanup**: For the dedicated Chrome profile, Guard may reclaim a demonstrably orphaned local `SingletonLock` only after two minutes, when its recorded PID no longer exists and Guard holds its own profile mutex, with repeated file identity checks. Live, recent, foreign-host, malformed, or unverified locks are retained and reported; other Chrome instances and login data are never removed.
+- **Orphan lock cleanup**: For the dedicated Chrome profile, Guard may reclaim a demonstrably orphaned local `SingletonLock` only after two minutes, when its recorded PID no longer exists and Guard holds its own profile mutex, with repeated file identity checks. Live, recent, foreign-host, malformed, or unverified locks are retained and reported; other Chrome instances and login data are never removed. When Guard's own sign-in process exits, Guard clears its verified `SingletonLock` and releases the profile lock before resuming sync.
 - **Profile isolation and staleness**: The dedicated browser has its own sign-in profile and does not copy cookies or account data from everyday Chrome; the first connection needs a separate sign-in, and subsequent upgrades retain that profile. Guard receives only validated usage numbers, plan, and month. Unlimited Pro plans have no finite progress bar; temporary failures retain the last successful values and actual sync time; the stale threshold follows the selected interval with a minimum of 15 minutes; expired authentication prompts to sign in again.
 
 > [!NOTE]
