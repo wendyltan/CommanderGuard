@@ -41,6 +41,7 @@ cat > "$PLIST_TMP" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$PLIST_TMP" >/dev/null
+chmod 644 "$PLIST_TMP"
 if [[ -f "$PLIST" ]]; then launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true; fi
 APP_PROCESS="$APP/Contents/MacOS/CommanderGuard"
 for pid in $(pgrep -f "^$APP_PROCESS$"); do

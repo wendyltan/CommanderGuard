@@ -156,7 +156,9 @@ The compact menu bar overview shows the three status layers, local activity, and
 | **概览 (Overview)** | The conclusion and next step; separate channel, tool, and ChatGPT evidence with times; local activity, recovery deferral reason, and a usage summary (expand “查看证据与限制” for full diagnosis) |
 | **操作记录 (Activity)** | Time, action, and result; duration and anonymous session attribution appear in the selected detail, retaining stable session colors. `ping` is hidden by default; older records with unknown times expand separately; includes search, filters, and independent detail scrolling |
 | **故障与恢复 (Incidents and recovery)** | Diagnosis and guidance first, then incident and recovery evidence; local recovery follows the explanation and retains impact checks and per-attempt confirmation |
-| **设置 (Settings)** | Grouped switches show probe permission, automatic recovery permission and effective state, and keep-awake status. “更多选项” (More options) provides interval, manual ping, and account sign-in/refresh/pause controls; account and sync status form their own group |
+| **设置 (Settings)** | Grouped switches show probe permission, automatic recovery permission and effective state, and keep-awake status. “更多选项” (More options) contains the probe interval and manual ping. “账户与同步” (Account & Sync) contains connect/sign-in, refresh/finish sign-in, pause, and auto-sync interval controls, plus usage and the last successful sync time |
+
+Routine status refreshes preserve the current page and selected record. Text reflows as you narrow the window, and you can scroll to content at the bottom of the page.
 
 <details>
 <summary>Channel evidence rules, unsupported-ping fallback, and toggle semantics</summary>
@@ -172,7 +174,7 @@ The compact menu bar overview shows the three status layers, local activity, and
 
 This shows Desktop Commander cloud tool calls usage, separate from your ChatGPT subscription limits. It is optional and requires Google Chrome. The progress bar shows the used share of the included total (100% means the period's included calls are used, not a fixed count of 100); UI previews use sample data.
 
-1. Click **“连接”** (connect) in the Settings account usage section (or **“登录”** when re-sign-in is required), and sign in on the official site in Guard's dedicated browser window (Google sign-in is supported).
+1. In Settings under “账户与同步” (Account & Sync), click **“连接”** (connect) or **“登录”** (sign in), then sign in on the official site in Guard's dedicated browser window (Google sign-in is supported).
 2. While Guard's login window is open, the button says **“完成登录”** (finish sign-in); click it after signing in so Guard closes the login process it started and reads usage (or close the dedicated window and click **“刷新”**). Everyday Chrome is unaffected, and Guard will not force-close an unowned browser holding the dedicated profile.
 3. Under **“自动同步”** (automatic sync), choose “手动” (manual) or 1, 2, 5, 10, 30, or 60 minutes (default 5 minutes; survives relaunches; changing it does not immediately send a request). Click **“暂停”** (pause) to stop future syncs and cancel an active read without signing out.
 
