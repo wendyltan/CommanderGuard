@@ -4578,6 +4578,7 @@ final class GuardRecordRowView: NSTableRowView {
 }
 
 final class GuardActionButton: NSButton {
+    override var isEnabled: Bool { didSet { if isEnabled != oldValue { updateStyle() } } }
     override var intrinsicContentSize: NSSize {
         let size = super.intrinsicContentSize
         return NSSize(width: size.width + 22, height: 32)
@@ -4616,7 +4617,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private var compactActivityTitle: NSTextField?
     private var compactQuota: NSTextField?
     private var compactQuotaTime: NSTextField?
-    private var compactChatDetail: NSTextField?
     private var compactSummary: NSTextField?
     private var compactRecoveryButton: NSButton?
     private let recoveryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/CommanderGuard/channel-recovery.json")
@@ -4641,6 +4641,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private var panelWindow: NSWindow?
     private var compactPreviewWindow: NSWindow?
     private var panelPage = 0
+    private var renderedPanelPage: Int?
+    private var panelPageStructure: [[String]]?
+    private var panelPageFields: [NSTextField] = []
+    private var panelNeedsLayout = false
     private var panelScroll: NSScrollView?
     private var panelSidebarButtons: [NSButton] = []
     private var panelSidebarFooter: NSTextField?
@@ -4692,6 +4696,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private var recordSplitView: NSSplitView?
     private var recordSplitInitialized = false
     private var recordSteps: [ActivityStep] = []
+    private struct RecordRow: Equatable {
+        let id: String
+        let time: String
+        let detail: String
+        let historical: Bool
+        let command: Bool
+        let result: String
+        let resultColor: NSColor
+    }
+    private var recordRows: [RecordRow] = []
+    private let recordTimeFormatters = ["HH:mm:ss", "MM-dd\nHH:mm:ss"].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        return formatter
+    }
     private var selectedRecordID: String?
     private var historicalRecordsExpanded = false
     private var historicalRecordsToggle: NSButton?
@@ -5571,26 +5591,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     }
     private func renderQuota() {
         ageQuota()
-        quotaValue?.stringValue = quotaDisplay()
+        updatePanelText(quotaValue, to: quotaDisplay())
         quotaOverviewValue?.stringValue = quotaDisplay()
         quotaValue?.textColor = quotaIsStale(quota, now: Date(), refreshSeconds: quotaRefreshSeconds) ? .systemOrange : .labelColor
         quotaOverviewValue?.textColor = quotaValue?.textColor
-        quotaStatus?.stringValue = quotaStatusDisplay()
+        updatePanelText(quotaStatus, to: quotaStatusDisplay())
         quotaOverviewStatus?.stringValue = quotaStatusDisplay()
         let quotaNeedsAttention = quota.state == .unavailable || quotaIsStale(quota, now: Date(), refreshSeconds: quotaRefreshSeconds)
         quotaStatus?.textColor = quotaNeedsAttention ? .systemOrange : .secondaryLabelColor
         quotaOverviewStatus?.textColor = quotaNeedsAttention ? .systemOrange : .secondaryLabelColor
-        quotaSynced?.stringValue = "上次成功同步：\(displayEvidenceTime(quota.syncedAt))"
+        updatePanelText(quotaSynced, to: "上次成功同步：\(displayEvidenceTime(quota.syncedAt))")
         quotaOverviewSynced?.stringValue = "上次成功同步：\(displayEvidenceTime(quota.syncedAt))"
-        quotaButton?.title = quotaEnabled ? "登录" : "连接"
+        let connectTitle = quotaEnabled ? "登录" : "连接"
+        if let button = quotaButton, button.title != connectTitle { button.title = connectTitle; panelNeedsLayout = true }
         quotaButton?.isEnabled = !previewMode && !quotaRequestInFlight && quota.state != .refreshing
-        quotaRefreshButton?.title = quotaBrowser.hasOwnedLogin ? "完成登录" : "刷新"
+        let refreshTitle = quotaBrowser.hasOwnedLogin ? "完成登录" : "刷新"
+        if let button = quotaRefreshButton, button.title != refreshTitle { button.title = refreshTitle; panelNeedsLayout = true }
         quotaRefreshButton?.isEnabled = !previewMode && !quotaRequestInFlight && quota.state != .refreshing
         quotaPauseButton?.isEnabled = !previewMode && quotaEnabled
         if !quotaIntervalMenuOpen { quotaIntervalPicker?.selectItem(at: quotaRefreshOptions.firstIndex(of: quotaRefreshSeconds) ?? 3) }
         if let progress = quotaProgress {
             let finite = quota.total.flatMap { total in quota.used.map { (total, $0) } }
-            progress.isHidden = finite == nil
+            if progress.isHidden != (finite == nil) { progress.isHidden = finite == nil; panelNeedsLayout = true }
             if let (total, used) = finite { progress.doubleValue = total == 0 ? 0 : min(1, Double(used) / Double(total)) }
         }
         if let progress = quotaOverviewProgress {
@@ -5622,7 +5644,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         synced.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         if quotaIsStale(quota, now: Date(), refreshSeconds: quotaRefreshSeconds) { value.textColor = .systemOrange }
         let stack = vertical(6)
-        [actions, intervalRow, value, progress, status, synced].forEach { stack.addArrangedSubview($0); $0.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 15, bottom: 12, right: 15)
+        stack.heightAnchor.constraint(greaterThanOrEqualToConstant: 65).isActive = true
+        [actions, intervalRow, value, progress, status, synced].forEach { stack.addArrangedSubview($0); $0.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -30).isActive = true }
         quotaButton = connect; quotaPauseButton = pause; quotaRefreshButton = refresh; quotaIntervalPicker = interval; quotaValue = value; quotaStatus = status; quotaSynced = synced; quotaProgress = progress
         return stack
     }
@@ -5862,19 +5886,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         panelPage = page
         if panelWindow == nil { buildPanel() }
         renderPanel()
-        renderPanelPage()
         panelWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
     @objc private func openLogWindow() { showPanel(page: 1) }
     @objc private func openDiagnosticWindow() { showPanel(page: 2) }
     @objc private func openSettingsPage() { showPanel(page: 3) }
-    @objc private func panelPageChanged(_ sender: NSButton) { panelPage = sender.tag; renderPanelPage() }
+    @objc private func panelPageChanged(_ sender: NSButton) { panelPage = sender.tag; renderPanel() }
     @objc private func toggleAdvancedOptions(_ sender: NSButton) {
         panelAdvancedOptions?.isHidden.toggle()
         sender.image = NSImage(systemSymbolName: panelAdvancedOptions?.isHidden == true ? "chevron.right" : "chevron.down", accessibilityDescription: nil)
         sender.setAccessibilityValue(panelAdvancedOptions?.isHidden == true ? "已收起" : "已展开")
-        renderPanelPage()
+        layoutPanelDocument()
     }
     @objc private func toggleEvidence(_ sender: NSButton) {
         evidenceExpanded.toggle()
@@ -5882,7 +5905,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         sender.title = evidenceExpanded ? "收起证据与限制" : "查看证据与限制"
         sender.image = NSImage(systemSymbolName: evidenceExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
         sender.setAccessibilityValue(evidenceExpanded ? "已展开" : "已收起")
-        renderPanelPage()
+        layoutPanelDocument()
     }
     @objc private func toggleIncidentDetail(_ sender: NSButton) {
         incidentExpanded.toggle()
@@ -5890,7 +5913,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         sender.title = incidentExpanded ? "收起本次授权恢复流程" : "查看本次授权恢复流程"
         sender.image = NSImage(systemSymbolName: incidentExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
         sender.setAccessibilityValue(incidentExpanded ? "已展开" : "已收起")
-        renderPanelPage()
+        layoutPanelDocument()
     }
 
     private func showOverviewPopover() {
@@ -5939,8 +5962,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 let line = NSBox(); line.boxType = .separator; line.heightAnchor.constraint(equalToConstant: 1).isActive = true
                 contentStack.addArrangedSubview(line); line.widthAnchor.constraint(equalTo: contentStack.widthAnchor, constant: -40).isActive = true
             }
-            compactChatDetail = label("", size: 11, color: GuardPalette.secondary)
-            compactChatDetail?.isHidden = true
             let taskGap = NSView(); taskGap.heightAnchor.constraint(equalToConstant: 17).isActive = true; contentStack.addArrangedSubview(taskGap)
             let taskTitle = label("当前任务", size: 13, weight: .medium); compactActivityTitle = taskTitle
             compactActivity = label("等待本机操作记录", size: 11, color: GuardPalette.secondary)
@@ -6000,8 +6021,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         compactLabels[1].stringValue = tool == "工具执行已验证" ? "最近一次已验证" : tool
         let chat = chatMonitorSummary(snapshot.timeline)
         compactLabels[2].stringValue = chatOverviewTitle(chat) == "后续连接已恢复" ? "仍需人工核对" : chatOverviewTitle(chat)
-        compactChatDetail?.stringValue = ""
-        compactChatDetail?.toolTip = chatOverviewDetail(chat)
+        compactLabels[2].toolTip = chatOverviewDetail(chat)
         let activity = snapshot.activity.activeCount > 0 ? "有 \(snapshot.activity.activeCount) 项活动" : activityOverviewText(snapshot.activity)
         compactSummary?.stringValue = "\(activity)，自动恢复\(snapshot.activity.activeCount > 0 ? "暂缓" : (recoveryLedger.autoRecoveryEnabled ? "受安全条件约束" : "已暂停"))。"
         compactActivityTitle?.stringValue = currentCallStep(snapshot.activity).map { CommanderActivity.menuDetail($0.detail) } ?? "当前任务"
@@ -6073,7 +6093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         let row = NSStackView(views: [icon, left, NSView(), right])
         row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 10
         row.edgeInsets = NSEdgeInsets(top: 13, left: 15, bottom: 13, right: 15)
-        row.heightAnchor.constraint(equalToConstant: 66).isActive = true
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 66).isActive = true
         return row
     }
     private func buildPanel() {
@@ -6183,24 +6203,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         panelManualCheck = check
         [recovery, wake, check].forEach { $0.isEnabled = !previewMode }
         panelRecoveryToggle = recovery; panelWakeToggle = wake
-        let recoveryStatus = label("自动恢复：等待检查", size: 12, color: .secondaryLabelColor)
+        let recoveryStatus = label("自动恢复：等待检查", size: 11, color: .secondaryLabelColor)
         recoveryStatus.maximumNumberOfLines = 2
         panelRecoveryStatus = recoveryStatus
-        let wakeStatus = label("保持唤醒：等待检查", size: 12, color: .secondaryLabelColor)
+        let wakeStatus = label("保持唤醒：等待检查", size: 11, color: .secondaryLabelColor)
         wakeStatus.maximumNumberOfLines = 2
         panelWakeStatus = wakeStatus
         let manualCheckStatus = label("", size: 12, color: .secondaryLabelColor)
         manualCheckStatus.maximumNumberOfLines = 0
         panelManualCheckStatus = manualCheckStatus
-        let manualCheckRow = NSStackView(views: [check, manualCheckStatus]); manualCheckRow.orientation = .horizontal; manualCheckRow.alignment = .centerY; manualCheckRow.spacing = 8
+        let manualCheckRow = vertical(8)
+        manualCheckRow.addArrangedSubview(check); manualCheckRow.addArrangedSubview(manualCheckStatus)
+        manualCheckStatus.widthAnchor.constraint(equalTo: manualCheckRow.widthAnchor).isActive = true
         let probeToggle = NSSwitch(); probeToggle.target = self; probeToggle.action = #selector(toggleActiveProbing); probeToggle.controlSize = .small
         probeToggle.setAccessibilityLabel("云端主动探测（可能消耗额度）")
         probeToggle.toolTip = "默认关闭，计费关系未确认。开启后按所选间隔发送一次 ping；自动、手动、命令行及恢复后检查共用持久间隔，失败也开始计时，不自动附加工具检查。关闭阻止新的云端工具请求并暂停自动恢复；已提交请求可能仍计费。本机观察、设备状态与额度同步继续。"
         probeToggle.isEnabled = !previewMode
         panelProbeToggle = probeToggle
-        let probeBudget = label(pingUnavailableReason ?? activeProbeStatus.display, size: 12, weight: .semibold)
-        probeBudget.font = .systemFont(ofSize: 12, weight: .regular)
-        probeBudget.textColor = .secondaryLabelColor
+        let probeBudget = label(pingUnavailableReason ?? activeProbeStatus.display, size: 11, color: .secondaryLabelColor)
         let probeInterval = NSPopUpButton()
         probeInterval.addItems(withTitles: ActiveProbeBudget.intervalTitles)
         probeInterval.selectItem(at: ActiveProbeBudget.intervalOptions.firstIndex(of: activeProbeStatus.intervalSeconds) ?? ActiveProbeBudget.defaultIntervalIndex)
@@ -6218,7 +6238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             let row = NSStackView(views: [text, NSView(), control])
             row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 12
             row.edgeInsets = NSEdgeInsets(top: 12, left: 15, bottom: 12, right: 15)
-            row.heightAnchor.constraint(equalToConstant: 65).isActive = true
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 65).isActive = true
             return row
         }
         let controlRows = vertical(0)
@@ -6242,7 +6262,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         for view in [controlCard.arrangedSubviews[1], advanced] { view.widthAnchor.constraint(equalTo: controlCard.widthAnchor).isActive = true }
         panelControlCard = controlCard
         panelQuotaSection = quotaSection()
-        advanced.addArrangedSubview(panelQuotaSection!); panelQuotaSection!.widthAnchor.constraint(equalTo: advanced.widthAnchor).isActive = true
 
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
         scroll.contentInsets = NSEdgeInsets(top: 24, left: 26, bottom: 20, right: 26)
@@ -6251,7 +6270,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         scroll.widthAnchor.constraint(equalTo: layout.widthAnchor).isActive = true
         panelWindow = window
         renderQuota()
-        renderPanelPage()
     }
     private func stamp(_ date: Date?) -> String { date.map { DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .medium) } ?? "暂无" }
     private func referenceTime(_ date: Date?) -> String {
@@ -6302,36 +6320,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     private func renderPanel() {
         guard panelWindow != nil else { return }
         let now = Date()
-        panelSidebarFooter?.stringValue = "本机服务：\(snapshot.service)\n仅展示已有证据"
+        updatePanelText(panelSidebarFooter, to: "本机服务：\(snapshot.service)\n仅展示已有证据")
         let channelLive = channelSummary(snapshot, now: now)
         if let category = channelIncident.activeCategory {
-            panelConnection?.stringValue = category.title
+            updatePanelText(panelConnection, to: category.title)
             panelConnection?.textColor = category == .cloudRealtimeCapacity ? GuardPalette.amber : .systemRed
-            panelConnectionTime?.stringValue = referenceTime(lastPingAt)
+            updatePanelText(panelConnectionTime, to: referenceTime(lastPingAt))
             let detail = channelIncidentHandling(now: now)
-            panelConnectionDetail?.stringValue = middleTruncate(detail, limit: 56)
+            updatePanelText(panelConnectionDetail, to: middleTruncate(detail, limit: 56))
             panelConnectionDetail?.toolTip = detail
         } else {
-            panelConnection?.stringValue = channelLive
+            updatePanelText(panelConnection, to: channelLive)
             let toolSuccessAt = recentChannelToolSuccess(snapshot, now: now)
             let marker = channelIndicator(service: snapshot.service, state: snapshot.channelState, checked: snapshot.channelChecked, successfulToolAt: toolSuccessAt, disconnectedAt: snapshot.channelDisconnectedAt, resolvedAt: snapshot.channelResolvedAt, now: now)
             panelConnection?.textColor = marker == "●" ? GuardPalette.green : (marker == "!" ? .systemRed : GuardPalette.text)
-            panelConnectionTime?.stringValue = referenceTime(toolSuccessAt ?? lastPingAt)
+            updatePanelText(panelConnectionTime, to: referenceTime(toolSuccessAt ?? lastPingAt))
             let evidenceDetail = toolSuccessAt != nil || channelLive == "通道待确认" ? channelEvidenceDetail(snapshot, now: now) : displayPingResult(manualPingBusy || channelBusy ? deferredReason : snapshot.channelDetail)
             let channelDetail = [manualNotice.map(displayPingResult), evidenceDetail].compactMap { $0 }.joined(separator: "；")
-            panelConnectionDetail?.stringValue = middleTruncate(channelDetail, limit: 56)
+            updatePanelText(panelConnectionDetail, to: middleTruncate(channelDetail, limit: 56))
             panelConnectionDetail?.toolTip = channelDetail
         }
 
         let toolState = toolExecutionSummary(now: now)
-        panelToolExecution?.stringValue = toolState == "工具执行已验证" ? "已验证" : toolState
+        updatePanelText(panelToolExecution, to: toolState == "工具执行已验证" ? "已验证" : toolState)
         panelToolExecution?.textColor = snapshot.toolExecutionState == "失败" ? .systemRed : (toolExecutionFresh(snapshot, now: now) ? GuardPalette.green : GuardPalette.text)
-        panelToolExecutionTime?.stringValue = referenceTime(snapshot.toolExecutionChecked)
-        panelToolExecutionDetail?.stringValue = middleTruncate(snapshot.toolExecutionDetail, limit: 56)
+        updatePanelText(panelToolExecutionTime, to: referenceTime(snapshot.toolExecutionChecked))
+        updatePanelText(panelToolExecutionDetail, to: middleTruncate(snapshot.toolExecutionDetail, limit: 56))
         panelToolExecutionDetail?.toolTip = snapshot.toolExecutionDetail
 
         let chat = chatMonitorSummary(snapshot.timeline)
-        panelChat?.stringValue = chatOverviewTitle(chat) == "后续连接已恢复" ? "原回答待核对" : chatOverviewTitle(chat)
+        updatePanelText(panelChat, to: chatOverviewTitle(chat) == "后续连接已恢复" ? "原回答待核对" : chatOverviewTitle(chat))
         if panelChat?.stringValue == "回答异常" || panelChat?.stringValue == "连接异常" {
             panelChat?.textColor = GuardPalette.amber
         } else if panelChat?.stringValue == "原回答待核对" {
@@ -6340,14 +6358,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             panelChat?.textColor = GuardPalette.secondary
         }
         let latestAppAt = snapshot.timeline.latestAppEvent.flatMap { ISO8601DateFormatter.parse($0.sourceAt ?? $0.observedAt) }
-        panelChatTime?.stringValue = panelChat?.stringValue == "原回答待核对" ? "无法从日志确认完整性" : referenceTime(latestAppAt)
-        panelChatDetail?.stringValue = chatOverviewDetail(chat)
+        updatePanelText(panelChatTime, to: panelChat?.stringValue == "原回答待核对" ? "无法从日志确认完整性" : referenceTime(latestAppAt))
+        updatePanelText(panelChatDetail, to: chatOverviewDetail(chat))
         panelChatDetail?.toolTip = panelChatDetail?.stringValue
 
 
         let probeStatus = activeProbeStatus
         panelProbeToggle?.state = probeStatus.enabled ? .on : .off
-        panelProbeBudget?.stringValue = pingUnavailableReason ?? probeStatus.display
+        updatePanelText(panelProbeBudget, to: pingUnavailableReason ?? probeStatus.display)
         if !probeIntervalMenuOpen { panelProbeIntervalPicker?.selectItem(at: ActiveProbeBudget.intervalOptions.firstIndex(of: probeStatus.intervalSeconds) ?? ActiveProbeBudget.defaultIntervalIndex) }
         panelManualCheck?.isEnabled = !previewMode && pingUnavailableReason == nil && probeStatus.blockReason == nil && !manualPingBusy && !channelBusy && !watchdog.recovering
         let manualReason = (previewMode ? "预览中，按钮不会发送请求" : nil)
@@ -6358,32 +6376,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             ?? (snapshot.service != "运行中" ? "Commander 服务未运行" : nil)
             ?? (channelIncident.activeCategory == nil && Date().timeIntervalSince(watchdog.startedAt) < 90 ? "启动等待中，暂不能检查" : nil)
         let checkGuidance = manualReason.map { "暂不可检查：\($0)" } ?? "手动 ping 会占用一次所选检查间隔"
-        panelManualCheckStatus?.stringValue = [manualNotice.map(displayPingResult), checkGuidance].compactMap { $0 }.joined(separator: "\n")
+        updatePanelText(panelManualCheckStatus, to: [manualNotice.map(displayPingResult), checkGuidance].compactMap { $0 }.joined(separator: "\n"))
         panelManualCheckStatus?.textColor = manualReason?.contains("失败") == true || manualReason?.contains("异常") == true ? .systemOrange : .secondaryLabelColor
         panelRecoveryToggle?.state = recoveryLedger.autoRecoveryEnabled ? .on : .off
         panelWakeToggle?.state = paused ? .off : .on
         let recoveryState = recoveryAvailability()
         let recoveryBlocked = recoveryState.hasPrefix("云端容量异常")
         let effectiveRecovery = recoveryState.hasPrefix("已开启 · ") ? String(recoveryState.dropFirst("已开启 · ".count)) : recoveryState
-        panelRecoveryStatus?.stringValue = recoveryLedger.autoRecoveryEnabled ? "自动恢复：开 · \(middleTruncate(effectiveRecovery, limit: 78))" : "自动恢复：关"
-        panelRecoveryStatus?.font = .systemFont(ofSize: 13, weight: .bold)
+        updatePanelText(panelRecoveryStatus, to: recoveryLedger.autoRecoveryEnabled ? "自动恢复：开 · \(middleTruncate(effectiveRecovery, limit: 78))" : "自动恢复：关")
         panelRecoveryStatus?.textColor = recoveryBlocked ? .systemOrange : .secondaryLabelColor
-        panelWakeStatus?.stringValue = "保持唤醒：\(wakePreventionSummary(enabled: !paused, serviceRunning: snapshot.service == "运行中", assertionActive: assertion != 0))"
+        updatePanelText(panelWakeStatus, to: "保持唤醒：\(wakePreventionSummary(enabled: !paused, serviceRunning: snapshot.service == "运行中", assertionActive: assertion != 0))")
         renderPanelPage()
     }
-    private func row(_ title: String, _ value: String, color: NSColor = .labelColor) -> NSView {
+    private func updatePanelText(_ field: NSTextField?, to value: String) {
+        guard let field, field.stringValue != value else { return }
+        field.stringValue = value
+        if field.window === panelWindow, !field.isHiddenOrHasHiddenAncestor { panelNeedsLayout = true }
+    }
+    private func panelValueLabel(_ value: String, size: CGFloat = 13, weight: NSFont.Weight = .regular, color: NSColor = GuardPalette.text) -> NSTextField {
+        let field = label(value, size: size, weight: weight, color: color)
+        panelPageFields.append(field)
+        return field
+    }
+    private func refreshPanelValues(_ values: [String], structure: [[String]]) -> Bool {
+        guard panelPageStructure == structure, panelPageFields.count == values.count else {
+            panelPageStructure = structure
+            panelPageFields.removeAll()
+            return false
+        }
+        for (field, value) in zip(panelPageFields, values) { updatePanelText(field, to: value) }
+        return true
+    }
+    private func row(_ title: String, _ value: String) -> NSView {
         let h = NSStackView(); h.orientation = .horizontal; h.alignment = .top; h.spacing = 14
         let key = label(title, size: 12, weight: .medium, color: .secondaryLabelColor)
         key.widthAnchor.constraint(equalToConstant: 128).isActive = true
-        let content = label(value, size: 13, color: color)
+        let content = panelValueLabel(value, size: 13, color: .labelColor)
         if ["首次", "最近", "发生", "恢复", "最近探测"].contains(title) { content.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular); content.textColor = .secondaryLabelColor }
         h.addArrangedSubview(key); h.addArrangedSubview(content)
         return h
     }
-    private func section(_ title: String, subtitle: String? = nil, rows: [(String, String)]) -> NSView {
+    private func section(_ title: String, rows: [(String, String)]) -> NSView {
         let stack = vertical(8)
         stack.addArrangedSubview(label(title, size: 15, weight: .semibold))
-        if let subtitle { stack.addArrangedSubview(label(subtitle, size: 12, color: .secondaryLabelColor)) }
         for (key, value) in rows { let item = row(key, value); stack.addArrangedSubview(item); item.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         return stack
     }
@@ -6391,7 +6426,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         guard let scroll = panelScroll else { return }
         panelSectionCount = sections.count
         scroll.window?.contentView?.layoutSubtreeIfNeeded()
-        let oldY = scroll.contentView.bounds.origin.y
         let viewport = scroll.contentView.bounds
 
         let root = TopAlignedPanelDocumentView(frame: NSRect(origin: .zero, size: viewport.size))
@@ -6420,32 +6454,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         ])
 
         scroll.documentView = root
-        root.layoutSubtreeIfNeeded()
-        let contentHeight = max(viewport.height, 24 + stack.fittingSize.height + 20)
-        root.setFrameSize(NSSize(width: viewport.width, height: contentHeight))
-        root.layoutSubtreeIfNeeded()
-
-        let maxY = max(0, contentHeight - viewport.height)
-        let restoredY = min(max(0, oldY), maxY)
+        layoutPanelDocument(scrollY: viewport.minY)
+        panelNeedsLayout = false
+    }
+    private func layoutPanelDocument(scrollY: CGFloat? = nil) {
+        guard let scroll = panelScroll, let root = scroll.documentView as? TopAlignedPanelDocumentView,
+              let stack = root.subviews.first as? NSStackView else { return }
+        scroll.window?.contentView?.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        let viewport = clip.bounds
+        func fitDocument(to size: NSSize) {
+            root.setFrameSize(NSSize(width: size.width, height: root.frame.height))
+            root.layoutSubtreeIfNeeded()
+            root.setFrameSize(NSSize(width: size.width, height: max(size.height, ceil(stack.frame.maxY) + 20)))
+        }
+        fitDocument(to: viewport.size)
+        // A legacy scrollbar can take up width when expansion starts to overflow.
+        if clip.bounds.size != viewport.size { fitDocument(to: clip.bounds.size) }
+        let maxY = max(0, root.bounds.height - clip.bounds.height)
+        let restoredY = min(max(0, scrollY ?? viewport.minY), maxY)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: restoredY))
         scroll.reflectScrolledClipView(scroll.contentView)
     }
     private func renderPanelPage() {
         guard panelWindow != nil, !quotaIntervalMenuOpen, !probeIntervalMenuOpen else { return }
-        let recordsPage = panelPage == 1
-        let titles = ["概览", "操作记录", "故障与恢复", "设置"]
-        panelPageTitle?.stringValue = titles.indices.contains(panelPage) ? titles[panelPage] : "概览"
-        for (index, button) in panelSidebarButtons.enumerated() {
-            (button as? GuardSidebarButton)?.selectedPage = index == panelPage
-            button.font = .systemFont(ofSize: 13, weight: index == panelPage ? .semibold : .regular)
-            button.setAccessibilityValue(index == panelPage ? "已选中" : "未选中")
+        defer {
+            if panelNeedsLayout { layoutPanelDocument(); panelNeedsLayout = false }
         }
-        panelHeroes?.isHidden = false
-        panelControlCard?.isHidden = false
-        panelConnectionDetail?.isHidden = false
-        panelToolExecutionDetail?.isHidden = false
-        panelChatDetail?.isHidden = false
-        panelScroll?.hasVerticalScroller = !recordsPage
+        let recordsPage = panelPage == 1
+        let pageChanged = renderedPanelPage != panelPage
+        if pageChanged {
+            renderedPanelPage = panelPage
+            panelPageStructure = nil
+            panelPageFields.removeAll()
+            panelPageTitle?.stringValue = ["概览", "操作记录", "故障与恢复", "设置"][panelPage]
+            for (index, button) in panelSidebarButtons.enumerated() {
+                (button as? GuardSidebarButton)?.selectedPage = index == panelPage
+                button.font = .systemFont(ofSize: 13, weight: index == panelPage ? .semibold : .regular)
+                button.setAccessibilityValue(index == panelPage ? "已选中" : "未选中")
+            }
+            panelScroll?.hasVerticalScroller = !recordsPage
+        }
         if recordsPage { renderLogPage(); return }
 
         if panelPage == 0 {
@@ -6464,6 +6513,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 activityRows.append(("注意", "本机操作日志仍在追赶；Guard 暂不判断为空闲"))
             }
             activityRows.append(("自动恢复", recoveryAvailability()))
+            let headline = activity.activeCount > 0 ? "当前任务受到保护" : (activity.error || activity.coverageGap ? "本机任务状态待确认" : "本机运行状态")
+            let subtitle = activity.activeCount > 0 ? "本机有 \(activity.activeCount) 项活动，自动恢复暂缓。" : "\(activityOverviewText(activity))，自动恢复\(recoveryLedger.autoRecoveryEnabled ? "受安全条件约束" : "已暂停")。"
+            let detailRows = [
+                ("消息通道", panelConnectionDetail?.toolTip ?? "暂无"),
+                ("本机工具", panelToolExecutionDetail?.toolTip ?? "暂无"),
+                ("ChatGPT 回答", panelChatDetail?.stringValue ?? "暂无"),
+                ("诊断", diagnosis.title), ("建议", diagnosis.nextAction), ("依据", diagnosis.evidence)
+            ] + activityRows
+            let taskLines: [String]
+            if let active = currentCallStep(activity) {
+                taskLines = [CommanderActivity.menuDetail(active.detail),
+                             "\(CommanderActivity.safeToolIdentifier(active.tool)) · \(active.uncertain ? "结果未确认" : "进行中")"]
+            } else {
+                taskLines = [activityOverviewText(activity)]
+            }
+            let accountText = quota.total == nil ? "\(quotaDisplay()) · \(quota.used.map { "累计调用 \($0.formatted()) 次" } ?? quotaStatusDisplay())" : "\(quotaDisplay()) · \(quotaStatusDisplay())"
+            let structure = [detailRows.map(\.0), taskLines.count == 2 ? ["任务", "状态"] : ["任务"]]
+            if refreshPanelValues([headline, subtitle] + detailRows.map(\.1) + taskLines + [accountText], structure: structure) { return }
+
             let emblem = PanelBackgroundView(); emblem.wantsLayer = true; emblem.fillColor = GuardPalette.selection
             emblem.layer?.cornerRadius = 12
             emblem.widthAnchor.constraint(equalToConstant: 44).isActive = true
@@ -6473,11 +6541,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             shield.contentTintColor = GuardPalette.blue; shield.translatesAutoresizingMaskIntoConstraints = false
             emblem.addSubview(shield)
             NSLayoutConstraint.activate([shield.centerXAnchor.constraint(equalTo: emblem.centerXAnchor), shield.centerYAnchor.constraint(equalTo: emblem.centerYAnchor), shield.widthAnchor.constraint(equalToConstant: 25), shield.heightAnchor.constraint(equalToConstant: 25)])
-            let headline = activity.activeCount > 0 ? "当前任务受到保护" : (activity.error || activity.coverageGap ? "本机任务状态待确认" : "本机运行状态")
-            let subtitle = activity.activeCount > 0 ? "本机有 \(activity.activeCount) 项活动，自动恢复暂缓。" : "\(activityOverviewText(activity))，自动恢复\(recoveryLedger.autoRecoveryEnabled ? "受安全条件约束" : "已暂停")。"
             let heroCopy = vertical(3)
-            heroCopy.addArrangedSubview(label(headline, size: 19, weight: .semibold))
-            heroCopy.addArrangedSubview(label(subtitle, size: 13, color: GuardPalette.secondary))
+            heroCopy.addArrangedSubview(panelValueLabel(headline, size: 19, weight: .semibold))
+            heroCopy.addArrangedSubview(panelValueLabel(subtitle, size: 13, color: GuardPalette.secondary))
             let hero = NSStackView(views: [emblem, heroCopy]); hero.orientation = .horizontal; hero.alignment = .centerY; hero.spacing = 13
             hero.heightAnchor.constraint(greaterThanOrEqualToConstant: 49).isActive = true
 
@@ -6489,12 +6555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             disclosureButton.isBordered = false; disclosureButton.contentTintColor = GuardPalette.blue
             disclosureButton.image = NSImage(systemSymbolName: evidenceExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil); disclosureButton.imagePosition = .imageLeading
             disclosureButton.setAccessibilityValue(evidenceExpanded ? "已展开" : "已收起")
-            let evidence = section("详细证据", rows: [
-                ("消息通道", panelConnectionDetail?.toolTip ?? "暂无"),
-                ("本机工具", panelToolExecutionDetail?.toolTip ?? "暂无"),
-                ("ChatGPT 回答", chatOverviewDetail(chatMonitorSummary(snapshot.timeline))),
-                ("诊断", diagnosis.title), ("建议", diagnosis.nextAction), ("依据", diagnosis.evidence)
-            ] + activityRows)
+            let evidence = section("详细证据", rows: detailRows)
             panelEvidenceDisclosure = evidence; evidence.isHidden = !evidenceExpanded
             verification.addArrangedSubview(disclosureButton); verification.addArrangedSubview(evidence)
             evidence.widthAnchor.constraint(equalTo: verification.widthAnchor).isActive = true
@@ -6502,22 +6563,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             let activitySection = vertical(4)
             activitySection.addArrangedSubview(label("本机活动", size: 13, weight: .semibold))
             let taskCopy = vertical(3)
-            if let active = currentCallStep(activity) {
-                taskCopy.addArrangedSubview(label(CommanderActivity.menuDetail(active.detail), size: 13, weight: .medium))
-                taskCopy.addArrangedSubview(label("\(CommanderActivity.safeToolIdentifier(active.tool)) · \(active.uncertain ? "结果未确认" : "进行中")", size: 11, color: GuardPalette.secondary))
-            } else {
-                taskCopy.addArrangedSubview(label(activityOverviewText(activity), size: 13, weight: .medium))
+            taskCopy.addArrangedSubview(panelValueLabel(taskLines[0], size: 13, weight: .medium))
+            if taskLines.count == 2 {
+                taskCopy.addArrangedSubview(panelValueLabel(taskLines[1], size: 11, color: GuardPalette.secondary))
             }
             let recordsButton = GuardActionButton(title: "查看记录", target: self, action: #selector(openLogWindow))
             let taskRow = NSStackView(views: [taskCopy, NSView(), recordsButton]); taskRow.orientation = .horizontal; taskRow.alignment = .centerY
-            taskRow.heightAnchor.constraint(equalToConstant: 68).isActive = true
+            taskRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 68).isActive = true
             activitySection.addArrangedSubview(taskRow); taskRow.widthAnchor.constraint(equalTo: activitySection.widthAnchor).isActive = true
             let taskLine = NSBox(); taskLine.boxType = .separator; taskLine.heightAnchor.constraint(equalToConstant: 1).isActive = true
             activitySection.addArrangedSubview(taskLine); taskLine.widthAnchor.constraint(equalTo: activitySection.widthAnchor).isActive = true
 
             let account = NSStackView(); account.orientation = .horizontal; account.alignment = .centerY
-            let accountText = quota.total == nil ? "\(quotaDisplay()) · \(quota.used.map { "累计调用 \($0.formatted()) 次" } ?? quotaStatusDisplay())" : "\(quotaDisplay()) · \(quotaStatusDisplay())"
-            account.addArrangedSubview(label(accountText, size: 12))
+            account.addArrangedSubview(panelValueLabel(accountText, size: 12))
             account.addArrangedSubview(NSView())
             let accountButton = NSButton(title: "账户与同步设置", target: self, action: #selector(openSettingsPage))
             accountButton.isBordered = false; accountButton.contentTintColor = GuardPalette.blue
@@ -6530,42 +6588,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         }
 
         if panelPage == 3 {
+            guard pageChanged else { return }
             let heading = vertical(5)
             heading.addArrangedSubview(label("守护设置", size: 21, weight: .semibold))
             heading.addArrangedSubview(label("许可与当前能否执行分别展示。", size: 12, color: GuardPalette.secondary))
-            let accountRows = vertical(0)
-            let accountSummary = NSStackView(views: [vertical(3), NSView(), label(quotaEnabled ? "已连接" : "未连接", size: 12, color: GuardPalette.secondary)])
-            accountSummary.orientation = .horizontal; accountSummary.alignment = .centerY
-            if let copy = accountSummary.arrangedSubviews.first as? NSStackView {
-                copy.addArrangedSubview(label(quotaDisplay(), size: 13, weight: .medium))
-                let usage = quota.used.map { "累计调用 \($0.formatted()) 次" } ?? quotaStatusDisplay()
-                copy.addArrangedSubview(label(usage, size: 11, color: GuardPalette.secondary))
-            }
-            accountSummary.edgeInsets = NSEdgeInsets(top: 12, left: 15, bottom: 12, right: 15)
-            accountSummary.heightAnchor.constraint(equalToConstant: 65).isActive = true
-            let sync = NSStackView(views: [vertical(3), NSView(), label(quotaRefreshSeconds == 0 ? "手动" : "每 \(quotaRefreshSeconds / 60) 分钟", size: 12, color: GuardPalette.secondary)])
-            sync.orientation = .horizontal; sync.alignment = .centerY
-            if let copy = sync.arrangedSubviews.first as? NSStackView {
-                copy.addArrangedSubview(label("自动同步", size: 13, weight: .medium))
-                copy.addArrangedSubview(label("上次成功同步 \(displayEvidenceTime(quota.syncedAt))", size: 11, color: GuardPalette.secondary))
-            }
-            sync.edgeInsets = NSEdgeInsets(top: 12, left: 15, bottom: 12, right: 15)
-            sync.heightAnchor.constraint(equalToConstant: 65).isActive = true
-            accountRows.addArrangedSubview(accountSummary)
-            let line = NSBox(); line.boxType = .separator; line.heightAnchor.constraint(equalToConstant: 1).isActive = true; accountRows.addArrangedSubview(line)
-            accountRows.addArrangedSubview(sync)
-            for view in accountRows.arrangedSubviews { view.widthAnchor.constraint(equalTo: accountRows.widthAnchor).isActive = true }
             let accountGroup = vertical(10)
             accountGroup.addArrangedSubview(label("账户与同步", size: 13, weight: .semibold))
-            accountGroup.addArrangedSubview(card(accountRows, padding: 0)); accountGroup.arrangedSubviews[1].widthAnchor.constraint(equalTo: accountGroup.widthAnchor).isActive = true
+            let accountCard = card(panelQuotaSection!, padding: 0)
+            accountGroup.addArrangedSubview(accountCard)
+            accountCard.widthAnchor.constraint(equalTo: accountGroup.widthAnchor).isActive = true
             setSections([heading, panelControlCard!, accountGroup])
             return
         }
 
-        var datedSections: [(Date, NSView)] = []
+        var datedSections: [(date: Date, title: String, rows: [(String, String)])] = []
 
-        let restart = GuardActionButton(title: "人工授权重启本机服务…", target: self, action: #selector(manualRestart))
-        restart.toolTip = "先读取固定服务和受影响进程，再逐次确认中断；无需开启自动恢复或常规云端探测。"
         let manualBlock: String?
         if manualPreparing { manualBlock = "正在核对影响范围" }
         else if watchdog.recovering || recoveryLaunched { manualBlock = "已有恢复进行中" }
@@ -6573,16 +6610,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         else if !recoveryLedger.canAttempt(at: Date()) { manualBlock = "五分钟冷却中" }
         else if snapshot.service != "运行中" { manualBlock = "等待固定 Commander 服务运行" }
         else { manualBlock = nil }
-        restart.isEnabled = !previewMode && manualBlock == nil
-        panelManualRestart = restart
         let localBarrier = snapshot.activity.activeCount > 0 ? "本机调用进行中 \(snapshot.activity.activeCount) 次" :
             activitySafeForRecovery(snapshot.activity) ? "本机日志可判断近期调用已结束" : "本机调用或日志状态未知：\(activityDeferralReason(snapshot.activity))"
-        let manualHint = label("明确断链 \(watchdog.failures)/3；未知结果不计入自动重启。自动恢复：\(recoveryAvailability())。\n\(localBarrier)；后台进程需另行核对，点击按钮读取影响范围。\n共享探测：\(activeProbeStatus.display)。\n\(manualBlock ?? "逐次确认中断范围；可选择仅本机重启或再各检查一次通道与工具。")", size: 12, color: GuardPalette.secondary)
-        let manualContent = vertical(8)
-        manualContent.addArrangedSubview(label("本机恢复选项", size: 13, weight: .semibold))
-        manualContent.addArrangedSubview(label("重启本机服务不保证修复上游问题，必须先核对当前调用和后台影响。", size: 12, color: GuardPalette.secondary))
-        manualContent.addArrangedSubview(restart)
-        let manualCard = tintedCard(manualContent)
+        let manualHint = "明确断链 \(watchdog.failures)/3；未知结果不计入自动重启。自动恢复：\(recoveryAvailability())。\n\(localBarrier)；后台进程需另行核对，点击按钮读取影响范围。\n共享探测：\(activeProbeStatus.display)。\n\(manualBlock ?? "逐次确认中断范围；可选择仅本机重启或再各检查一次通道与工具。")"
 
         if let record = recoveryLedger.recent.first {
             let source = ["automatic": "自动恢复", "manual": "人工授权", "external": "外部变化"][record.source] ?? "未知来源"
@@ -6590,12 +6620,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             let service = record.service == "changed" ? "固定服务新实例已确认" : "固定服务变化未确认"
             let channel = ["healthy": "ping 成功", "offline": "设备仍离线", "failed": "检查失败或未知", "waiting": "等待共享探测间隔", "unknown": "未验证"][record.channel] ?? "未知"
             let tool = ["verified": "list_sessions 已执行", "failed": "检查失败或未知", "waiting": "等待后续共享探测间隔", "unknown": "未验证"][record.tool] ?? "未知"
-            datedSections.append((record.startedAt, section("最近恢复 · \(source)", rows: [
+            datedSections.append((record.startedAt, "最近恢复 · \(source)", [
                 ("开始", displayEvidenceTime(record.startedAt)),
                 ("进程", "原 PID \(record.oldPID) → \(record.newPID.map(String.init) ?? "未确认") · 预计影响 \(record.affectedCount) 个进程"),
                 ("执行", execution), ("本机服务", service), ("消息通道", channel), ("工具执行", tool),
                 ("原业务", "状态未知；Guard 不会自动重放原任务，请人工核对")
-            ])))
+            ]))
         }
 
         if let recentCategory = channelIncident.recentCategory {
@@ -6611,7 +6641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             }
             if let lastPingAt { issueRows.append(("最近探测", "\(displayEvidenceTime(lastPingAt)) · \(displayPingResult(lastPingResult))")) }
             if let lastRecoveryOutcome { issueRows.append(("恢复结果", lastRecoveryOutcome)) }
-            datedSections.append((channelIncident.lastSeen ?? channelIncident.firstSeen ?? .distantPast, section("Commander 连接", rows: issueRows)))
+            datedSections.append((channelIncident.lastSeen ?? channelIncident.firstSeen ?? .distantPast, "Commander 连接", issueRows))
         }
 
         let chat = chatMonitorSummary(snapshot.timeline)
@@ -6625,38 +6655,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             } else {
                 issueName = "对话状态刷新失败"
             }
-            datedSections.append((issueAt, section("ChatGPT 异常", rows: [
+            datedSections.append((issueAt, "ChatGPT 异常", [
                 ("问题", issueName),
                 ("发生", displayEvidenceTime(issueAt)),
                 ("当前情况", chat.history ?? "恢复情况未确认")
-            ])))
+            ]))
         }
 
         if datedSections.isEmpty {
-            datedSections.append((.distantPast, section("故障记录", rows: [("状态", "近期未记录到故障")])) )
+            datedSections.append((.distantPast, "故障记录", [("状态", "近期未记录到故障")]))
         }
         let diagnosis = currentDiagnosis()
-        let heading = vertical(5)
-        heading.addArrangedSubview(label("故障与恢复", size: 21, weight: .semibold))
-        heading.addArrangedSubview(label("连接恢复和原业务恢复分别记录。", size: 12, color: GuardPalette.secondary))
-        let timeline = vertical(0)
         let issue = snapshot.timeline.latestAppIssue
         let reopened = snapshot.timeline.history.last { $0.event == "chatgpt_pubsub_transport_opened" }
         let closed = snapshot.timeline.history.last { $0.event == "chatgpt_pubsub_transport_closed" }
         let issueName = issue?.event.contains("recovery_poll_failed") == true ? "回答恢复检查失败" :
             issue?.event.contains("recovery_started") == true ? "响应恢复尝试" : "对话状态刷新失败"
-        let events: [(Date?, String, String)] = [
+        var events: [(Date?, String, String)] = [
             (reopened.flatMap { ISO8601DateFormatter.parse($0.sourceAt ?? $0.observedAt) }, reopened == nil ? chatOverviewTitle(chat) : "后续连接已建立", "原回答是否完整：尚无法确认"),
             ((closed ?? issue).flatMap { ISO8601DateFormatter.parse($0.sourceAt ?? $0.observedAt) }, closed == nil ? issueName : "ChatGPT 更新连接中断", "仅记录本机观察到的连接事件")
         ]
-        for (index, event) in events.enumerated() {
-            if index == 1 && closed == nil && issue == nil { continue }
-            let time = label(event.0.map { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) } ?? "—", size: 12, color: GuardPalette.secondary)
+        if closed == nil && issue == nil { events.removeLast() }
+        let timelineText = events.map { date, title, note in
+            (date.map { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) } ?? "—", title, note)
+        }
+        let diagnosisRows = [("当前情况", diagnosis.title), ("建议操作", diagnosis.nextAction), ("依据", diagnosis.evidence), ("恢复限制", manualHint)]
+        let details = [("诊断与建议", diagnosisRows)] + datedSections.sorted { $0.date > $1.date }.map { ($0.title, $0.rows) }
+        let structure = [timelineText.map { _ in "事件" }] + details.map { [$0.0] + $0.1.map(\.0) }
+        let values = timelineText.flatMap { [$0.0, $0.1, $0.2] } + details.flatMap { $0.1.map(\.1) }
+        let restartEnabled = !previewMode && manualBlock == nil
+        if refreshPanelValues(values, structure: structure) {
+            panelManualRestart?.isEnabled = restartEnabled
+            return
+        }
+
+        let heading = vertical(5)
+        heading.addArrangedSubview(label("故障与恢复", size: 21, weight: .semibold))
+        heading.addArrangedSubview(label("连接恢复和原业务恢复分别记录。", size: 12, color: GuardPalette.secondary))
+        let timeline = vertical(0)
+        let restart = GuardActionButton(title: "人工授权重启本机服务…", target: self, action: #selector(manualRestart))
+        restart.toolTip = "先读取固定服务和受影响进程，再逐次确认中断；无需开启自动恢复或常规云端探测。"
+        restart.isEnabled = restartEnabled
+        panelManualRestart = restart
+        let manualContent = vertical(8)
+        manualContent.addArrangedSubview(label("本机恢复选项", size: 13, weight: .semibold))
+        manualContent.addArrangedSubview(label("重启本机服务不保证修复上游问题，必须先核对当前调用和后台影响。", size: 12, color: GuardPalette.secondary))
+        manualContent.addArrangedSubview(restart)
+        let manualCard = tintedCard(manualContent)
+
+        for event in timelineText {
+            let time = panelValueLabel(event.0, size: 12, color: GuardPalette.secondary)
             time.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
             time.widthAnchor.constraint(equalToConstant: 52).isActive = true
             let copy = vertical(4)
-            copy.addArrangedSubview(label(event.1, size: 13))
-            copy.addArrangedSubview(label(event.2, size: 11, color: GuardPalette.secondary))
+            copy.addArrangedSubview(panelValueLabel(event.1, size: 13))
+            copy.addArrangedSubview(panelValueLabel(event.2, size: 11, color: GuardPalette.secondary))
             let row = NSStackView(views: [time, copy]); row.orientation = .horizontal; row.alignment = .top; row.spacing = 12
             row.edgeInsets = NSEdgeInsets(top: 15, left: 0, bottom: 15, right: 0)
             timeline.addArrangedSubview(row); row.widthAnchor.constraint(equalTo: timeline.widthAnchor).isActive = true
@@ -6664,8 +6717,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             timeline.addArrangedSubview(line); line.widthAnchor.constraint(equalTo: timeline.widthAnchor).isActive = true
         }
         let detail = vertical(12)
-        detail.addArrangedSubview(section("诊断与建议", rows: [("当前情况", diagnosis.title), ("建议操作", diagnosis.nextAction), ("依据", diagnosis.evidence), ("恢复限制", manualHint.stringValue)]))
-        for item in datedSections.sorted(by: { $0.0 > $1.0 }).map(\.1) { detail.addArrangedSubview(item) }
+        for (title, rows) in details {
+            let item = section(title, rows: rows)
+            detail.addArrangedSubview(item)
+            item.widthAnchor.constraint(equalTo: detail.widthAnchor).isActive = true
+        }
         panelIncidentDisclosure = detail; detail.isHidden = !incidentExpanded
         let disclosure = NSButton(title: incidentExpanded ? "收起本次授权恢复流程" : "查看本次授权恢复流程", target: self, action: #selector(toggleIncidentDetail(_:)))
         disclosure.isBordered = false; disclosure.contentTintColor = GuardPalette.blue
@@ -6676,8 +6732,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
     }
     private func renderLogPage() {
         guard let scroll = panelScroll else { return }
-        panelWindow?.contentView?.layoutSubtreeIfNeeded()
-        scroll.layoutSubtreeIfNeeded()
         let doc: NSView
         if let document = recordDocument {
             doc = document
@@ -6685,7 +6739,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             let root = NSView(frame: scroll.contentView.bounds)
             root.autoresizingMask = [.width, .height]
             doc = root
-            scroll.documentView = doc
             recordDocument = doc
 
             let title = label("本机操作记录", size: 21, weight: .semibold)
@@ -6800,34 +6853,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             ])
         }
 
-        if scroll.documentView !== doc { scroll.documentView = doc }
-        doc.frame = scroll.contentView.bounds
-        let oldOrigin = scroll.contentView.bounds.origin
-        let oldTableOrigin = recordTableScroll?.contentView.bounds.origin ?? .zero
-        let oldDetailOrigin = recordDetailScroll?.contentView.bounds.origin ?? .zero
+        let pageChanged = scroll.documentView !== doc
+        if pageChanged { scroll.documentView = doc }
         let query = recordSearch?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let mode = recordFilter?.indexOfSelectedItem ?? 0
 
         let allSteps = snapshot.activity.steps
         let historicalCount = allSteps.filter(\.historical).count
-        historicalRecordsToggle?.title = "\(historicalRecordsExpanded ? "收起" : "较早")记录（时间不详，\(historicalCount)条）"
-        historicalRecordsToggle?.isHidden = historicalCount == 0
+        let historicalTitle = "\(historicalRecordsExpanded ? "收起" : "较早")记录（时间不详，\(historicalCount)条）"
+        let historyChanged = historicalRecordsToggle?.title != historicalTitle || historicalRecordsToggle?.isHidden != (historicalCount == 0)
+        if historyChanged {
+            historicalRecordsToggle?.title = historicalTitle
+            historicalRecordsToggle?.isHidden = historicalCount == 0
+        }
         recordSteps = allSteps.filter { step in
-            let owner = step.sessionAttributionConflict ? "" : (CommanderActivity.sessionDisplay(step.sessionKey) ?? "")
-            let text = "\(CommanderActivity.safeToolIdentifier(step.tool)) \(step.detail) \(owner)".lowercased()
-            let matchesQuery = query.isEmpty || text.contains(query)
+            let matchesQuery = query.isEmpty || recordSearchText(step).contains(query)
             let matchesMode = mode == 1 ? (!step.finished && !step.failed && !step.uncertain) : (mode == 2 ? (step.failed || step.uncertain) : true)
             let includeHistorical = !step.historical || historicalRecordsExpanded || !query.isEmpty || mode == 3
             return matchesQuery && matchesMode && includeHistorical && (mode == 3 || step.tool != "ping")
         }
 
-        if !recordSteps.contains(where: { $0.id == selectedRecordID }) { selectedRecordID = recordSteps.first?.id }
-        recordTable?.reloadData()
-        if let selectedRecordID, let index = recordSteps.firstIndex(where: { $0.id == selectedRecordID }) {
-            recordTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        let rows = recordSteps.map { step in
+            RecordRow(id: step.id, time: step.historical ? "时间未知" : recordTime(step.startedAt), detail: step.detail,
+                      historical: step.historical, command: step.tool == "start_process",
+                      result: step.failed ? "异常" : step.uncertain || step.historical ? "未确认" : step.finished ? "已返回" : "进行中",
+                      resultColor: step.failed ? .systemRed : step.uncertain || step.historical ? .secondaryLabelColor : .labelColor)
         }
+        let countChanged = rows.count != recordRows.count
+        let tableOrigin = recordTableScroll?.contentView.bounds.origin ?? .zero
+        if rows != recordRows {
+            let selection = rows.firstIndex(where: { $0.id == selectedRecordID }) ?? rows.indices.first
+            recordRows = rows
+            recordTable?.reloadData()
+            selectedRecordID = selection.map { rows[$0].id }
+            if let selection {
+                recordTable?.selectRowIndexes(IndexSet(integer: selection), byExtendingSelection: false)
+            }
+        }
+        if pageChanged || countChanged || historyChanged { layoutRecordPage() }
         updateRecordDetail()
-
+        if let tableScroll = recordTableScroll, tableScroll.contentView.bounds.origin != tableOrigin {
+            tableScroll.contentView.scroll(to: tableScroll.contentView.constrainBoundsRect(NSRect(origin: tableOrigin, size: tableScroll.contentView.bounds.size)).origin)
+            tableScroll.reflectScrolledClipView(tableScroll.contentView)
+        }
+    }
+    private func recordSearchText(_ step: ActivityStep) -> String {
+        let owner = step.sessionAttributionConflict ? "" : (CommanderActivity.sessionDisplay(step.sessionKey) ?? "")
+        return "\(CommanderActivity.safeToolIdentifier(step.tool)) \(step.detail) \(owner)".lowercased()
+    }
+    private func layoutRecordPage() {
+        guard let scroll = panelScroll, let doc = recordDocument, scroll.documentView === doc else { return }
+        panelWindow?.contentView?.layoutSubtreeIfNeeded()
+        doc.frame = NSRect(origin: .zero, size: scroll.contentView.bounds.size)
         scroll.layoutSubtreeIfNeeded()
         doc.layoutSubtreeIfNeeded()
         if let table = recordTable, let tableScroll = recordTableScroll {
@@ -6841,7 +6918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             }
             table.setFrameSize(NSSize(width: width, height: max(tableScroll.contentView.bounds.height, CGFloat(recordSteps.count) * table.rowHeight)))
         }
-        if let split = recordSplitView, let detailScroll = recordDetailScroll {
+        if let split = recordSplitView {
             split.layoutSubtreeIfNeeded()
             split.adjustSubviews()
             if !recordSplitInitialized && split.bounds.height > 240 {
@@ -6849,53 +6926,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 split.setPosition(min(240, max(180, split.bounds.height - 120)), ofDividerAt: 0)
             }
             layoutRecordDetail()
-            let detailCard = detailScroll.documentView!
-            let maxDetailY = max(0, detailCard.frame.height - detailScroll.contentView.bounds.height)
-            detailScroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, oldDetailOrigin.y), maxDetailY)))
-            detailScroll.reflectScrolledClipView(detailScroll.contentView)
-        }
-
-        scroll.contentView.scroll(to: oldOrigin)
-        scroll.reflectScrolledClipView(scroll.contentView)
-        if let tableScroll = recordTableScroll {
-            tableScroll.contentView.scroll(to: oldTableOrigin)
-            tableScroll.reflectScrolledClipView(tableScroll.contentView)
         }
     }
     @objc private func recordSearchChanged(_ sender: NSSearchField) { renderLogPage() }
     @objc private func recordFilterChanged(_ sender: NSPopUpButton) { renderLogPage() }
     @objc private func toggleHistoricalRecords(_ sender: NSButton) { historicalRecordsExpanded.toggle(); renderLogPage() }
-    func numberOfRows(in tableView: NSTableView) -> Int { recordSteps.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { recordRows.count }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { GuardRecordRowView() }
     private func recordTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm:ss" : "MM-dd\nHH:mm:ss"
-        return formatter.string(from: date)
+        recordTimeFormatters[Calendar.current.isDateInToday(date) ? 0 : 1].string(from: date)
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let step = recordSteps[row]
-        guard let identifier = tableColumn?.identifier.rawValue else { return nil }
-        let field = NSTextField(wrappingLabelWithString: "")
-        field.lineBreakMode = .byTruncatingTail
-        field.font = .systemFont(ofSize: 13)
-        field.cell?.truncatesLastVisibleLine = true
-        switch identifier {
+        guard let identifier = tableColumn?.identifier, recordRows.indices.contains(row) else { return nil }
+        let record = recordRows[row]
+        let field: NSTextField
+        if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTextField {
+            field = reused
+        } else {
+            field = NSTextField(wrappingLabelWithString: "")
+            field.identifier = identifier
+            field.lineBreakMode = .byTruncatingTail
+            field.cell?.truncatesLastVisibleLine = true
+        }
+        switch identifier.rawValue {
         case "time":
-            field.stringValue = step.historical ? "时间未知" : recordTime(step.startedAt)
+            field.stringValue = record.time
             field.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-            field.textColor = step.historical ? .secondaryLabelColor : .labelColor
+            field.textColor = record.historical ? .secondaryLabelColor : .labelColor
         case "action":
-            field.stringValue = step.detail
-            field.textColor = step.historical ? .secondaryLabelColor : .labelColor
-            if step.tool == "start_process" { field.font = .monospacedSystemFont(ofSize: 12, weight: .regular) }
+            field.stringValue = record.detail
+            field.font = record.command ? .monospacedSystemFont(ofSize: 12, weight: .regular) : .systemFont(ofSize: 13)
+            field.textColor = record.historical ? .secondaryLabelColor : .labelColor
         case "result":
-            field.stringValue = step.failed ? "异常" : step.uncertain || step.historical ? "未确认" : step.finished ? "已返回" : "进行中"
-            field.textColor = step.failed ? .systemRed : step.uncertain || step.historical ? .secondaryLabelColor : .labelColor
-        case "duration":
-            field.stringValue = step.historical ? "耗时未知" : step.uncertain ? "未确认" : step.duration.map(durationText) ?? barCallClock(step, uptime: ProcessInfo.processInfo.systemUptime)
-            field.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-            field.textColor = step.historical || step.uncertain ? .secondaryLabelColor : .labelColor
+            field.stringValue = record.result
+            field.font = .systemFont(ofSize: 13)
+            field.textColor = record.resultColor
         default: return nil
         }
         return field
@@ -6917,15 +6982,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         layoutRecordDetail()
     }
     func windowDidResize(_ notification: Notification) {
-        guard notification.object as? NSWindow === panelWindow, panelPage == 1 else { return }
-        renderLogPage()
+        guard notification.object as? NSWindow === panelWindow else { return }
+        if renderedPanelPage == 1 { layoutRecordPage() }
+        else { layoutPanelDocument() }
     }
     private func updateRecordDetail() {
-        defer { layoutRecordDetail() }
         guard let step = recordSteps.first(where: { $0.id == selectedRecordID }) else {
             let query = recordSearch?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let hasFoldedHistory = snapshot.activity.steps.contains(where: \.historical) && !historicalRecordsExpanded && query.isEmpty && (recordFilter?.indexOfSelectedItem ?? 0) != 3
-            recordDetail?.stringValue = hasFoldedHistory ? "本次启动后暂无新操作；较早记录可展开查看（时间不详）" : "当前筛选下没有匹配记录"
+            let value = hasFoldedHistory ? "本次启动后暂无新操作；较早记录可展开查看（时间不详）" : "当前筛选下没有匹配记录"
+            if recordDetail?.stringValue != value { recordDetail?.stringValue = value; layoutRecordDetail() }
             return
         }
         let time = step.historical ? "时间未知" : prominentStamp(step.startedAt)
@@ -6943,6 +7009,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 styled.addAttribute(.foregroundColor, value: colors[Int(hash[0]) % colors.count], range: NSRange(range, in: value))
             }
             recordDetail?.attributedStringValue = styled
+            layoutRecordDetail()
         }
     }
     private func loadPreviewSnapshot() {
@@ -7063,7 +7130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         snapshot.service = savedSidebarService; render()
         showOverviewPopover()
         verify(overviewPopover?.contentSize.width == 360 && compactLabels.count == 3 && compactActivity != nil && compactQuota != nil && compactSummary?.stringValue.contains("自动恢复") == true, "Compact overview must show a 360px snapshot with three statuses, activity, recovery state and quota")
-        verify(compactLabels[2].stringValue == "仍需人工核对" && compactChatDetail?.toolTip == chatOverviewDetail(chatMonitorSummary(snapshot.timeline)) && compactQuotaTime?.stringValue.contains("同步") == true, "Compact overview must show the concise answer limit, retain detail in its tooltip, and show quota sync time")
+        verify(compactLabels[2].stringValue == "仍需人工核对" && compactLabels[2].toolTip == chatOverviewDetail(chatMonitorSummary(snapshot.timeline)) && compactQuotaTime?.stringValue.contains("同步") == true, "Compact overview must show the concise answer limit, retain detail in its tooltip, and show quota sync time")
         if let compactRoot = overviewPopover?.contentViewController?.view,
            let compactLayout = compactRoot.subviews.first as? NSStackView {
             compactRoot.layoutSubtreeIfNeeded()
@@ -7138,6 +7205,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             verify(compactQuota?.stringValue == "Pro 无限制" && compactQuotaTime?.stringValue.contains("同步") == true, "Unlimited Pro quota must show its sync time")
         quota = savedCompactQuota; renderQuota()
         overviewPopover?.performClose(nil)
+        let styleButton = GuardActionButton(title: "预览", target: nil, action: nil)
+        styleButton.isEnabled = false
+        verify(styleButton.contentTintColor == GuardPalette.secondary, "Disabling an action button must immediately apply the disabled tint")
+        styleButton.isEnabled = true
+        verify(styleButton.contentTintColor == GuardPalette.text, "Enabling an action button must immediately restore the enabled tint")
         for size in [NSSize(width: 940, height: 620), NSSize(width: 760, height: 560)] {
             if size.width == 760 {
                 window.setFrame(NSRect(origin: window.frame.origin, size: window.minSize), display: false)
@@ -7217,7 +7289,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
             }
         }
         window.setContentSize(NSSize(width: 940, height: 620))
+        let savedActivity = snapshot.activity
+        guard let activeIndex = snapshot.activity.steps.firstIndex(where: { $0.id == "preview-2" }) else { verify(false, "Missing sample task"); return }
+        snapshot.activity.active = [snapshot.activity.steps[activeIndex].tool: 1]
         panelPage = 0; renderPanel(); root.layoutSubtreeIfNeeded(); scroll.layoutSubtreeIfNeeded()
+        let overviewDocument = scroll.documentView
+        renderPanel()
+        verify(scroll.documentView === overviewDocument, "Refreshing Overview must preserve the document and its controls")
+        snapshot.activity.steps[activeIndex].detail = "固定示例 · 刷新中的本机任务"
+        renderPanel()
+        verify(scroll.documentView === overviewDocument && panelPageFields.contains { $0.stringValue == "固定示例 · 刷新中的本机任务" },
+               "Updating a task must refresh its text in place")
+        snapshot.activity.active = [:]; renderPanel()
+        verify(scroll.documentView !== overviewDocument, "Removing activity rows must rebuild the Overview structure")
+        snapshot.activity = savedActivity; renderPanel()
         scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView)
         let savedQuota = quota
         quota = UsageQuota(state: .unlimited, used: 9893, total: nil, plan: "pro", month: "2026-10", syncedAt: Date()); renderQuota()
@@ -7231,16 +7316,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         verify(panelChat?.stringValue == "原回答待核对" && panelChatDetail?.stringValue.hasPrefix("原回答是否完整：无法确认") == true, "Reconnected status must stay distinct from original-answer completeness")
         verify(panelSectionCount == 4 && viewContainsView(scroll.documentView!, target: panelHeroes!), "Overview must order conclusion, evidence, activity, then account summary")
         verify(viewContainsButton(scroll.documentView!, title: "账户与同步设置") && panelEvidenceDisclosure?.isHidden == true, "Overview must show the account route and start with verbose evidence folded")
+        let scrollerStyle = scroll.scrollerStyle
+        scroll.scrollerStyle = .legacy
+        layoutPanelDocument()
+        let collapsedWidth = scroll.contentView.bounds.width
         button(in: scroll.documentView!, title: "查看证据与限制")?.performClick(nil)
         if let expanded = scroll.documentView as? TopAlignedPanelDocumentView, let stack = expanded.subviews.first as? NSStackView {
-            verify(evidenceExpanded && panelEvidenceDisclosure?.isHidden == false && expanded.frame.height >= stack.frame.maxY + 19,
-                   "Overview disclosure must immediately grow the scroll document")
+            verify(evidenceExpanded && panelEvidenceDisclosure?.isHidden == false && expanded.frame.height >= stack.frame.maxY + 19 &&
+                   scroll.contentView.bounds.width < collapsedWidth && abs(expanded.bounds.width - scroll.contentView.bounds.width) <= 1,
+                   "Overview disclosure must immediately grow and reflow after a legacy scrollbar appears")
         } else { verify(false, "Overview disclosure must keep a scrollable document") }
         button(in: scroll.documentView!, title: "收起证据与限制")?.performClick(nil)
         verify(!evidenceExpanded && panelEvidenceDisclosure?.isHidden == true, "Overview disclosure must collapse without losing its state")
+        scroll.scrollerStyle = scrollerStyle
+        layoutPanelDocument()
         verify(panelRecoveryToggle != nil && panelRecoveryToggle?.toolTip?.contains("不会重试原任务") == true, "Recovery control must explain its local-only action and safeguards")
         panelPage = 2; renderPanel()
         verify(panelManualRestart?.title == "人工授权重启本机服务…" && panelManualRestart?.isEnabled == false, "Fault page must show inert manual restart action in preview")
+        let faultDocument = scroll.documentView
+        let savedFailures = watchdog.failures
+        watchdog.failures = 2; renderPanel()
+        verify(scroll.documentView === faultDocument && panelPageFields.contains { $0.stringValue.hasPrefix("明确断链 2/3") }, "Fault evidence must update in place")
+        watchdog.failures = savedFailures; renderPanel()
+        let savedIssue = snapshot.timeline.latestAppIssue
+        snapshot.timeline.latestAppIssue = nil; renderPanel()
+        verify(scroll.documentView !== faultDocument, "Removing a fault section must rebuild its layout")
+        snapshot.timeline.latestAppIssue = savedIssue; renderPanel()
         button(in: scroll.documentView!, title: "查看本次授权恢复流程")?.performClick(nil)
         if let expanded = scroll.documentView as? TopAlignedPanelDocumentView, let stack = expanded.subviews.first as? NSStackView {
             verify(incidentExpanded && panelIncidentDisclosure?.isHidden == false && expanded.frame.height >= stack.frame.maxY + 19,
@@ -7275,6 +7376,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         }
         panelPage = 3; renderPanel(); root.layoutSubtreeIfNeeded()
         verify(panelControlCard?.isHidden == false && panelProbeToggle?.superview != nil && panelRecoveryToggle?.superview != nil && panelWakeToggle?.superview != nil && quotaIntervalPicker?.numberOfItems == quotaRefreshOptions.count && quotaIntervalPicker?.indexOfSelectedItem == (quotaRefreshOptions.firstIndex(of: quotaRefreshSeconds) ?? 3), "Settings must contain probe, recovery, wake, and account controls")
+        let subtitles = [panelProbeBudget, panelRecoveryStatus, panelWakeStatus]
+        verify(subtitles.allSatisfy { $0?.font == .systemFont(ofSize: 11, weight: .regular) }, "Settings subtitles must share the regular 11-point font")
+        guard let settingsStack = scroll.documentView?.subviews.first as? NSStackView,
+              let account = settingsStack.arrangedSubviews.last as? NSStackView else { verify(false, "Settings must contain an account group"); return }
+        verify((account.arrangedSubviews.first as? NSTextField)?.stringValue == "账户与同步", "Account controls must have their own group")
+        for control in [quotaButton, quotaRefreshButton, quotaPauseButton, quotaIntervalPicker, quotaProgress, quotaSynced] as [NSView?] {
+            verify(control.map { viewContainsView(account, target: $0) } == true, "All account controls and sync evidence must be available with more options collapsed")
+        }
+        let settingsDocument = scroll.documentView
+        renderPanel()
+        verify(scroll.documentView === settingsDocument, "Refreshing settings must preserve its controls")
         let storedQuotaInterval = UserDefaults.standard.object(forKey: "quotaRefreshSeconds") as? Int
         quotaIntervalPicker?.selectItem(at: 0)
         if let picker = quotaIntervalPicker { quotaRefreshIntervalChanged(picker) }
@@ -7283,12 +7395,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         quotaIntervalPicker?.selectItem(at: quotaRefreshOptions.firstIndex(of: quotaRefreshSeconds) ?? 3)
         button(in: scroll.documentView!, title: "更多选项")?.performClick(nil)
         if let expanded = scroll.documentView as? TopAlignedPanelDocumentView, let stack = expanded.subviews.first as? NSStackView {
-            verify(panelAdvancedOptions?.isHidden == false && expanded.frame.height >= stack.frame.maxY + 19 && quotaButton?.superview != nil,
-                   "Settings disclosure must immediately expose account controls inside scrollable content")
+            verify(panelAdvancedOptions?.isHidden == false && expanded.frame.height >= stack.frame.maxY + 19 && viewContainsView(panelAdvancedOptions!, target: panelManualCheck!),
+                   "Settings disclosure must immediately expose probe options inside scrollable content")
         } else { verify(false, "Settings disclosure must keep a scrollable document") }
         button(in: scroll.documentView!, title: "更多选项")?.performClick(nil)
         verify(panelAdvancedOptions?.isHidden == true, "Settings disclosure must collapse")
-        verify(quotaProgress?.isHidden == false && quotaSynced?.stringValue.contains("上次成功同步") == true, "Account settings must retain usage and sync evidence in advanced options")
+        verify(quotaProgress?.isHidden == false && quotaSynced?.stringValue.contains("上次成功同步") == true, "Account settings must retain usage and sync evidence when probe options are collapsed")
+
+        let noticeBeforeResize = manualNotice
+        manualNotice = String(repeating: "固定样例，用于验证窄窗中的手动检查结果换行。", count: 6)
+        for page in 0...3 {
+            panelPage = page; renderPanel()
+            switch page {
+            case 0: button(in: scroll.documentView!, title: "查看证据与限制")?.performClick(nil)
+            case 2: button(in: scroll.documentView!, title: "查看本次授权恢复流程")?.performClick(nil)
+            case 3: button(in: scroll.documentView!, title: "更多选项")?.performClick(nil)
+            default: break
+            }
+            let document = scroll.documentView!
+            window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 760, height: 560)), display: false)
+            root.layoutSubtreeIfNeeded(); scroll.layoutSubtreeIfNeeded()
+            let viewport = scroll.contentView.bounds
+            verify(window.frame.size == NSSize(width: 760, height: 560) && abs(document.bounds.width - viewport.width) <= 1 && document.bounds.height >= viewport.height - 1,
+                   "Page \(page) must recalculate its document at 760×560 while visible")
+            if page == 1 {
+                verify(recordSplitView!.frame.minY >= 19 && recordSplitView!.frame.maxY <= document.bounds.maxY && recordDetailScroll!.frame.height >= 100 && recordTableScroll!.frame.height >= 100,
+                       "Both records panes must stay within the minimum-size document")
+            } else if let stack = document.subviews.first as? NSStackView, let last = stack.arrangedSubviews.last {
+                let bottom = last.convert(last.bounds, to: document).maxY
+                verify(bottom + 19 <= document.bounds.maxY, "Page \(page) must reserve the bottom inset after wrapping")
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, document.bounds.height - viewport.height)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                verify(bottom <= scroll.contentView.bounds.maxY + 1, "Page \(page) bottom controls must be reachable by scrolling")
+            } else { verify(false, "Page \(page) must have bottom content") }
+            if page == 3, let check = panelManualCheck, let status = panelManualCheckStatus, let row = check.superview {
+                let textHeight = status.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: status.bounds.width, height: .greatestFiniteMagnitude)).height
+                verify(!check.frame.intersects(status.frame) && status.frame.width >= row.bounds.width - 1 && status.bounds.height >= textHeight - 1,
+                       "The manual check status must use the available line width below the button")
+            }
+            window.setContentSize(NSSize(width: 940, height: 620))
+            switch page {
+            case 0: button(in: scroll.documentView!, title: "收起证据与限制")?.performClick(nil)
+            case 2: button(in: scroll.documentView!, title: "收起本次授权恢复流程")?.performClick(nil)
+            case 3: button(in: scroll.documentView!, title: "更多选项")?.performClick(nil)
+            default: break
+            }
+        }
+        manualNotice = noticeBeforeResize
         panelPage = 0; renderPanel(); root.layoutSubtreeIfNeeded(); scroll.layoutSubtreeIfNeeded()
         if let overviewRoot = scroll.documentView as? TopAlignedPanelDocumentView,
            let overviewStack = overviewRoot.subviews.first as? NSStackView {
@@ -7362,9 +7515,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         verify(recordDetail?.stringValue.contains("swift test --filter ConnectionTests") == true && recordDetail?.stringValue.contains("归属：会话 ") == true && recordDetail?.stringValue.contains("归属未确认") == false, "Selecting a row must retain verified attribution without unconfirmed ownership noise")
         verify(recordDetail?.attributedStringValue.attributes(at: 0, effectiveRange: nil)[.font] != nil, "Verified session detail must retain styled attribution")
         let selectedID = selectedRecordID
+        guard let actionCell = table.view(atColumn: 1, row: selected, makeIfNecessary: true) as? NSTextField else { verify(false, "Missing action cell"); return }
+        verify(actionCell.identifier == table.tableColumns[1].identifier, "Record cells must have a column reuse identifier")
+        let savedAction = actionCell.stringValue
+        actionCell.stringValue = "固定样例 · 检查单元格是否重新绑定"
         renderPanel()
+        verify(actionCell.stringValue == "固定样例 · 检查单元格是否重新绑定" && table.view(atColumn: 1, row: selected, makeIfNecessary: false) === actionCell,
+               "Unchanged record rows must stay bound during refresh")
         verify(selectedRecordID == selectedID && recordDetail?.stringValue.contains("swift test --filter ConnectionTests") == true, "Selected record detail must survive refresh")
         let previewSteps = snapshot.activity.steps
+        let activeRecord = previewSteps.firstIndex { $0.id == selectedID }!
+        snapshot.activity.steps[activeRecord].duration = 1234
+        renderPanel()
+        verify(recordDetail?.stringValue.contains("1234 秒") == true && actionCell.stringValue == "固定样例 · 检查单元格是否重新绑定",
+               "A duration change must update the detail without reloading the three-column table")
+        actionCell.stringValue = savedAction
+        snapshot.activity.steps[activeRecord].finished = true
+        renderPanel()
+        verify((table.view(atColumn: 2, row: selected, makeIfNecessary: true) as? NSTextField)?.stringValue == "已返回" && selectedRecordID == selectedID,
+               "A changed row result must update the table and preserve selection")
         snapshot.activity.steps = [previewSteps.first(where: \.historical)!]
         recordSearch?.stringValue = ""; recordFilter?.selectItem(at: 0); renderLogPage()
         verify(recordSteps.isEmpty && recordDetail?.stringValue.contains("本次启动后暂无新操作") == true, "An all-historical list must explain why recent rows are folded")
