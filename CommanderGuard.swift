@@ -2713,17 +2713,19 @@ struct ChannelIncidentState: Codable {
 
     init(now: Date = Date()) { lastProcessedTimelineAt = now }
 
-    mutating func observe(_ category: ChannelIncidentCategory, at date: Date) -> Bool {
+    mutating func observe(_ category: ChannelIncidentCategory, at date: Date, immediate: Bool = false) -> Bool {
         if category == .cloudRealtimeCapacity { lastCapacitySeen = max(lastCapacitySeen ?? date, date) }
         let wasActive = activeCategory != nil
         if !wasActive {
-            if category == .channelDisruption {
+            if category == .channelDisruption && !immediate {
                 var pending = pendingDisruption ?? PendingDisruption(firstSeen: date, lastSeen: date, count: 0)
                 pending.lastSeen = max(pending.lastSeen, date)
                 pending.count += 1
                 pendingDisruption = pending
                 guard pending.count >= 3 || date.timeIntervalSince(pending.firstSeen) >= Self.disruptionGrace else { return false }
                 activate(category, first: pending.firstSeen, last: pending.lastSeen, count: pending.count, at: date)
+            } else if category == .channelDisruption, let pending = pendingDisruption {
+                activate(category, first: min(pending.firstSeen, date), last: max(pending.lastSeen, date), count: pending.count + 1, at: date)
             } else {
                 activate(category, first: date, last: date, count: 1, at: date)
             }
@@ -5345,6 +5347,20 @@ private func selfTestChannelGrace(in dir: URL, now: Date) {
                  "Sanitized reconnects must reload, and stderr must not emit them")
     let savedTimeline = String(decoding: try! Data(contentsOf: timelineURL), as: UTF8.self)
     precondition(!savedTimeline.contains("PRIVATE_RECONNECT_DETAIL") && !savedTimeline.contains("PRIVATE_ERROR_DETAIL"))
+
+    var probeConfirmed = ChannelIncidentState(now: start.addingTimeInterval(30))
+    precondition(probeConfirmed.observe(.channelDisruption, at: start.addingTimeInterval(31), immediate: true))
+    precondition(probeConfirmed.activeCategory == .channelDisruption && probeConfirmed.pendingDisruption == nil && probeConfirmed.eventCount == 1)
+    let reconnectAfterProbe = [TimelineEvent(source: "commander", event: TimelineEvent.commanderReconnected, sourceAt: nil,
+                                             observedAt: ISO8601DateFormatter.flex.string(from: start.addingTimeInterval(32)))]
+    _ = probeConfirmed.processTimeline(reconnectAfterProbe, now: start.addingTimeInterval(32), explicitDisconnects: &failures) { "read_only_recheck_scheduled" }
+    precondition(probeConfirmed.activeCategory == .channelDisruption, "An explicit cloud disconnect must not be suppressed by a reconnect log")
+
+    var probeAfterPending = ChannelIncidentState(now: start.addingTimeInterval(35))
+    precondition(!probeAfterPending.observe(.channelDisruption, at: start.addingTimeInterval(36)))
+    precondition(probeAfterPending.observe(.channelDisruption, at: start.addingTimeInterval(38), immediate: true))
+    precondition(probeAfterPending.activeCategory == .channelDisruption && probeAfterPending.pendingDisruption == nil
+                 && probeAfterPending.firstSeen == start.addingTimeInterval(36) && probeAfterPending.eventCount == 2)
 }
 
 private enum GuardBrand {
@@ -5912,7 +5928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
 
         if case .noLiveConnection = result {
             snapshot.channelDisconnectedAt = now
-            _ = channelIncident.observe(.channelDisruption, at: now)
+            _ = channelIncident.observe(.channelDisruption, at: now, immediate: true)
         }
         channelIncident.lastProbeAt = now
         channelIncident.lastProbeResult = probeAuditResult(result)
