@@ -936,6 +936,8 @@ func isConfirmedExternalProcessRestart(oldPID: Int32, newPID: Int32, oldProcessE
 }
 
 struct TimelineEvent: Codable {
+    static let commanderReconnected = "Commander状态: 通道已重连"
+
     let source: String
     let event: String
     let sourceAt: String?
@@ -966,7 +968,7 @@ struct IncidentDiagnosis {
     let nextAction: String
     let evidence: String
 
-    static func make(timeline: TimelineSummary, activity: ActivitySummary, service: String = "未知", channelState: String = "未知", now: Date) -> IncidentDiagnosis {
+    static func make(timeline: TimelineSummary, activity: ActivitySummary, service: String = "未知", channelState: String = "未知", now: Date, confirmedDisruptionThrough: Date = .distantFuture) -> IncidentDiagnosis {
         let retained = timeline.history + (timeline.latestAppIssue.map { [$0] } ?? [])
         var seen = Set<String>()
         let events = retained.filter { event in
@@ -974,7 +976,8 @@ struct IncidentDiagnosis {
             return seen.insert(key).inserted
         }.compactMap { event -> (TimelineEvent, Date)? in
             let raw = event.source == "chatgpt_app" ? (event.sourceAt ?? event.observedAt) : event.observedAt
-            guard let date = ISO8601DateFormatter.parse(raw), now.timeIntervalSince(date) >= 0 else { return nil }
+            guard let date = ISO8601DateFormatter.parse(raw), date <= now,
+                  channelIncidentCategory(for: event) != .channelDisruption || date <= confirmedDisruptionThrough else { return nil }
             return (event, date)
         }
         let recent = events.filter { now.timeIntervalSince($0.1) <= 900 }
@@ -1373,8 +1376,9 @@ final class TimelineReader {
         }
         var found = !appLogs.isEmpty
         let commanderMissing = !manager.fileExists(atPath: commanderLog.path)
-        if !commanderMissing { found = true; tail(commanderLog, source: "commander", now: now) }
+        // For the same observation time, apply stderr drops before stdout reconnects.
         if let commanderErrorLog, manager.fileExists(atPath: commanderErrorLog.path) { found = true; tail(commanderErrorLog, source: "commander_stderr", now: now) }
+        if !commanderMissing { found = true; tail(commanderLog, source: "commander", now: now) }
         let activePaths = Set(appLogs.map { $0.path } + [commanderLog.path] + (commanderErrorLog.map { [$0.path] } ?? []))
         cursors = cursors.filter { activePaths.contains($0.key) }; partial = partial.filter { activePaths.contains($0.key) }; discarding = discarding.filter { activePaths.contains($0.key) }
         if !found { coverage = "日志缺失 · Commander 调用归属未确认" }
@@ -1444,6 +1448,11 @@ final class TimelineReader {
     private func parse(_ bytes: Data, source: String, now: Date) {
         let line = String(decoding: bytes, as: UTF8.self)
         if source == "commander" || source == "commander_stderr" {
+            if source == "commander",
+               ["✅ Channel subscribed", "✅ Channel self-healed during backoff", "✅ Desktop Commander Remote is connected"].contains(where: { line.hasPrefix($0) }) {
+                append(TimelineEvent(source: source, event: TimelineEvent.commanderReconnected, sourceAt: nil, observedAt: ISO8601DateFormatter.flex.string(from: now)))
+                return
+            }
             if source == "commander", let parsed = CommanderActivity.parse(Data(line.utf8)) {
                 let type = parsed.2 == "received" ? "receipt" : (parsed.2 == "failed" ? "error" : "completion")
                 append(TimelineEvent(source: source, event: "调用\(type): \(CommanderActivity.tools[parsed.1] ?? "本机操作")", sourceAt: nil, observedAt: ISO8601DateFormatter.flex.string(from: now)))
@@ -1501,6 +1510,7 @@ final class TimelineReader {
         guard event.failureKind == nil || (event.source == "chatgpt_app" && event.event == "chatgpt_completion_transport_recovery_started" && event.failureKind == "resume_unavailable") else { return false }
         if event.source == "commander" {
             guard event.conversationTitle == nil else { return false }
+            if event.event == TimelineEvent.commanderReconnected { return event.sourceAt == nil }
             if event.event.hasPrefix("Commander错误: ") { return event.sourceAt == nil && Set(["回传结果写入失败", "通道能力写入失败", "调用认领失败", "心跳写入失败", "心跳失败", "认证刷新失败", "认证刷新异常", "通道错误", "云端实时服务连接池异常", "通道订阅超时", "通道关闭", "调用处理器拒绝", "调用处理器异常", "失败结果报告失败"]).contains(String(event.event.dropFirst("Commander错误: ".count))) }
             guard event.sourceAt == nil, let colon = event.event.range(of: ": ") else { return false }
             let kind = String(event.event[..<colon.lowerBound]), tool = String(event.event[colon.upperBound...])
@@ -2679,6 +2689,14 @@ enum ChannelIncidentCategory: String, Codable {
 }
 
 struct ChannelIncidentState: Codable {
+    struct PendingDisruption: Codable {
+        let firstSeen: Date
+        var lastSeen: Date
+        var count: Int
+    }
+
+    private static let disruptionGrace: TimeInterval = 15
+    private(set) var pendingDisruption: PendingDisruption?
     var activeCategory: ChannelIncidentCategory?
     var recentCategory: ChannelIncidentCategory?
     var firstSeen: Date?
@@ -2699,15 +2717,16 @@ struct ChannelIncidentState: Codable {
         if category == .cloudRealtimeCapacity { lastCapacitySeen = max(lastCapacitySeen ?? date, date) }
         let wasActive = activeCategory != nil
         if !wasActive {
-            activeCategory = category
-            recentCategory = category
-            firstSeen = date
-            lastSeen = date
-            recoveredAt = nil
-            eventCount = 1
-            alertIssued = false
-            recheckAttempt = 0
-            nextRecheck = date
+            if category == .channelDisruption {
+                var pending = pendingDisruption ?? PendingDisruption(firstSeen: date, lastSeen: date, count: 0)
+                pending.lastSeen = max(pending.lastSeen, date)
+                pending.count += 1
+                pendingDisruption = pending
+                guard pending.count >= 3 || date.timeIntervalSince(pending.firstSeen) >= Self.disruptionGrace else { return false }
+                activate(category, first: pending.firstSeen, last: pending.lastSeen, count: pending.count, at: date)
+            } else {
+                activate(category, first: date, last: date, count: 1, at: date)
+            }
             return true
         }
         if activeCategory == .channelDisruption && category == .cloudRealtimeCapacity {
@@ -2718,6 +2737,70 @@ struct ChannelIncidentState: Codable {
         lastSeen = max(lastSeen ?? date, date)
         eventCount += 1
         return false
+    }
+
+    private mutating func activate(_ category: ChannelIncidentCategory, first: Date, last: Date, count: Int, at now: Date) {
+        pendingDisruption = nil
+        activeCategory = category
+        recentCategory = category
+        firstSeen = first
+        lastSeen = last
+        recoveredAt = nil
+        eventCount = count
+        alertIssued = false
+        recheckAttempt = 0
+        nextRecheck = now
+    }
+
+    private mutating func promoteExpiredDisruption(at now: Date) -> Bool {
+        guard activeCategory == nil, let pending = pendingDisruption,
+              now.timeIntervalSince(pending.firstSeen) >= Self.disruptionGrace else { return false }
+        activate(.channelDisruption, first: pending.firstSeen, last: pending.lastSeen, count: pending.count, at: now)
+        return true
+    }
+
+    mutating func processTimeline(_ events: [TimelineEvent], now: Date, explicitDisconnects: inout Int,
+                                  recheckAction: () -> String) -> [ChannelDecisionRecord] {
+        let cursor = lastProcessedTimelineAt
+        let rows = events.compactMap { event -> (TimelineEvent, Date)? in
+            guard let date = ISO8601DateFormatter.parse(event.observedAt), date > cursor else { return nil }
+            return (event, date)
+        }.sorted { $0.1 < $1.1 }
+        var decisions: [ChannelDecisionRecord] = []
+        func record(_ kind: String, _ result: String, _ action: String, at date: Date, category: ChannelIncidentCategory?) {
+            decisions.append(ChannelDecisionRecord(at: date, kind: kind, result: result, category: category?.rawValue,
+                                                   explicitDisconnects: explicitDisconnects, action: action))
+        }
+        for (event, date) in rows {
+            lastProcessedTimelineAt = date
+            if promoteExpiredDisruption(at: date) {
+                record("incident", "channel_disruption_grace_expired", recheckAction(), at: date, category: .channelDisruption)
+            }
+            if let category = channelIncidentCategory(for: event) {
+                _ = observe(category, at: date)
+                let signal = category == .cloudRealtimeCapacity ? "cloud_realtime_capacity" : "channel_disruption"
+                let action = activeCategory == nil ? "awaiting_transient_reconnect" : recheckAction()
+                record("signal", signal, action, at: date, category: activeCategory ?? category)
+                if consumeCapacityAlert() {
+                    record("alert", "cloud_capacity_alerted_once", "wait_for_cloud_recovery", at: date, category: .cloudRealtimeCapacity)
+                }
+            } else if event.source == "commander" && event.event == TimelineEvent.commanderReconnected {
+                if activeCategory != nil {
+                    nextRecheck = min(nextRecheck ?? now, now)
+                } else if let pending = pendingDisruption, date >= pending.firstSeen {
+                    pendingDisruption = nil
+                    record("incident", "transient_self_healed", "suppressed_transient_disruption", at: date, category: .channelDisruption)
+                }
+            } else if isCommanderRemoteCallReceipt(event), canDeclareRecovered(afterHealthyProbeAt: date) {
+                markRecovered(at: date)
+                explicitDisconnects = 0
+                record("incident", "recovered_by_remote_call", "fault_history_retained", at: date, category: recentCategory)
+            }
+        }
+        if promoteExpiredDisruption(at: now) {
+            record("incident", "channel_disruption_grace_expired", recheckAction(), at: now, category: .channelDisruption)
+        }
+        return decisions
     }
 
     mutating func markRecovered(at date: Date) {
@@ -3342,7 +3425,7 @@ final class MCPChannelProbe: NSObject, URLSessionDataDelegate, URLSessionTaskDel
 
     private static func classifyError(_ message: String, code: Any?, deviceID: String, method: ChannelProbeMethod) -> ChannelProbeResult {
         if isExplicitlyOffline(message, code: code, deviceID: deviceID) { return .noLiveConnection }
-        if method == .ping, message.range(of: #"^(?:Error: )?Tool ping not found\.?\z"#, options: .regularExpression) != nil {
+        if method == .ping, message.range(of: #"^(?:Error: |MCP error -32602: )?Tool ping not found\.?\z"#, options: .regularExpression) != nil {
             return .unknown(unsupportedDiagnostic)
         }
         return .unknown("MCP 服务返回工具或协议错误")
@@ -4204,6 +4287,21 @@ func selfTest() {
         precondition(reason.contains("只读 list_sessions"))
     } else { preconditionFailure("Unsupported ping must be unknown and advertise the fallback") }
     precondition(classifyProbe(unsupportedPing, id: "other") == 2, "A mismatched JSON-RPC id must not classify as unsupported")
+    func prefixedPingError(_ message: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": "request", "result": ["isError": true, "content": [["type": "text", "text": message]]]]
+    }
+    let unsupportedPrefixedPing = prefixedPingError("MCP error -32602: Tool ping not found")
+    let unsupportedData = try! JSONSerialization.data(withJSONObject: unsupportedPrefixedPing)
+    let unsupportedResult = MCPChannelProbe.classify(unsupportedData, id: "request", deviceID: device)
+    if case .unknown(let reason) = unsupportedResult {
+        precondition(reason == "云端未提供 ping；后续改用只读 list_sessions")
+    } else { preconditionFailure("The live -32602 response must classify as unsupported") }
+    for message in ["MCP error -32602: Tool ping not found\n", "MCP error -32602: Tool ping not found for this device"] {
+        let data = try! JSONSerialization.data(withJSONObject: prefixedPingError(message))
+        MCPChannelProbe.recordUnsupportedResult(MCPChannelProbe.classify(data, id: "request", deviceID: device))
+    }
+    MCPChannelProbe.recordUnsupportedResult(MCPChannelProbe.classify(unsupportedData, id: "request", deviceID: device, method: .listSessions))
+    precondition(!MCPChannelProbe.unsupportedInSession, "Only the exact ping error should enable fallback")
     var fileNotFound = unsupportedPing
     fileNotFound["result"] = ["isError": true, "content": [["type": "text", "text": "Error: File ping not found."]]]
     precondition(classifyProbe(fileNotFound) == 2, "File errors must not disable ping")
@@ -4577,8 +4675,10 @@ func selfTest() {
     let capacityIncidentEvent = TimelineEvent(source: "commander", event: "Commander错误: 云端实时服务连接池异常", sourceAt: nil, observedAt: ISO8601DateFormatter.flex.string(from: now.addingTimeInterval(1)))
     precondition(channelIncidentCategory(for: genericIncidentEvent) == .channelDisruption)
     precondition(channelIncidentCategory(for: capacityIncidentEvent) == .cloudRealtimeCapacity)
-    var incidentTest = ChannelIncidentState(now: now.addingTimeInterval(-1))
-    precondition(incidentTest.observe(.channelDisruption, at: now))
+    var incidentTest = ChannelIncidentState(now: now.addingTimeInterval(-16))
+    var incidentDisconnects = 0
+    precondition(!incidentTest.observe(.channelDisruption, at: now.addingTimeInterval(-15)))
+    _ = incidentTest.processTimeline([], now: now, explicitDisconnects: &incidentDisconnects) { "read_only_recheck_scheduled" }
     precondition(incidentTest.activeCategory == .channelDisruption && incidentTest.eventCount == 1)
     incidentTest.scheduleAfterCheck(now: now)
     precondition(incidentTest.nextRecheck == now.addingTimeInterval(10) && incidentTest.recheckAttempt == 1)
@@ -4619,6 +4719,7 @@ func selfTest() {
     legacyObject.removeValue(forKey: "lastCapacitySeen")
     try! JSONSerialization.data(withJSONObject: legacyObject).write(to: incidentFile)
     var loadedLegacyIncident = ChannelIncidentState.load(from: incidentFile, now: now)
+    precondition(loadedLegacyIncident.pendingDisruption == nil && loadedLegacyIncident.activeCategory == .cloudRealtimeCapacity)
     precondition(loadedLegacyIncident.capacitySuppressionActive(at: now.addingTimeInterval(299)))
     _ = loadedLegacyIncident.observe(.channelDisruption, at: now.addingTimeInterval(250))
     precondition(!loadedLegacyIncident.capacitySuppressionActive(at: now.addingTimeInterval(302)), "Legacy incidents use lastSeen as conservative capacity evidence")
@@ -5074,8 +5175,7 @@ func selfTest() {
     let missingCoverage = IncidentDiagnosis.make(timeline: TimelineSummary(coverage: "读取失败"), activity: ActivitySummary(state: "未观察到新调用", observed: now.addingTimeInterval(-600)), now: now)
     precondition(missingCoverage.title.contains("覆盖") && missingCoverage.startedAt == nil, "An unrelated call timestamp cannot become a diagnostic gap start")
     precondition(IncidentDiagnosis.make(timeline: oldTimeline, activity: safeIdle, now: now).title.contains("较早"), "A successful probe must not clear an answer issue")
-    let unsupportedData = try! JSONSerialization.data(withJSONObject: unsupportedPing)
-    MCPChannelProbe.recordUnsupportedResult(MCPChannelProbe.classify(unsupportedData, id: "request", deviceID: device))
+    MCPChannelProbe.recordUnsupportedResult(unsupportedResult)
     let fallback = MCPChannelProbe()
     precondition(MCPChannelProbe.unsupportedInSession && fallback.method == .listSessions)
     let fallbackBudget = ActiveProbeBudget(directory: dir.appendingPathComponent("fallback-probe-budget"))
@@ -5136,7 +5236,9 @@ func selfTest() {
     eventSnapshot.cloud = "设备离线（服务器记录）"
     precondition(!fallbackDue(at: due.addingTimeInterval(-1)) && fallbackDue(at: due))
     eventSnapshot.cloud = "服务器登记在线"
-    _ = eventIncident.observe(.channelDisruption, at: due)
+    _ = eventIncident.observe(.channelDisruption, at: due.addingTimeInterval(-15))
+    precondition(!fallbackDue(at: due), "An online device with a pending incident must not trigger a fallback")
+    _ = eventIncident.processTimeline([], now: due, explicitDisconnects: &incidentDisconnects) { "read_only_recheck_scheduled" }
     precondition(fallbackDue(at: due))
     eventSnapshot.activity.steps = [ActivityStep(id: "business-return", tool: "read_file", detail: "", startedAt: due.addingTimeInterval(-121),
                                                 startedUptime: 0, duration: 1, finished: true)]
@@ -5150,7 +5252,99 @@ func selfTest() {
     precondition(localRestartSuppressed(for: eventIncident, at: due.addingTimeInterval(299)) && !fallbackDue(at: due.addingTimeInterval(299)))
     precondition(fallbackDue(at: due.addingTimeInterval(300)))
     precondition(enabledBudget.setEnabled(false, now: due) && !fallbackDue(at: due.addingTimeInterval(300)))
+    selfTestChannelGrace(in: dir, now: now)
     print("CommanderGuard self-test passed")
+}
+
+private func selfTestChannelGrace(in dir: URL, now: Date) {
+    let start = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+    let stdout = dir.appendingPathComponent("grace-stdout.log")
+    let stderr = dir.appendingPathComponent("grace-stderr.log")
+    let timelineURL = dir.appendingPathComponent("grace-timeline.jsonl")
+    let incidentURL = dir.appendingPathComponent("grace-incident.json")
+    let audit = ChannelDecisionJournal(url: dir.appendingPathComponent("grace-decisions.jsonl"))
+    try! Data().write(to: stdout)
+    try! Data().write(to: stderr)
+    let reader = TimelineReader(appRoot: dir.appendingPathComponent("empty"), commanderLog: stdout, commanderErrorLog: stderr,
+                                journal: timelineURL, conversationLabelsURL: dir.appendingPathComponent("missing-labels.json"))
+    reader.poll(now: start)
+    func append(_ line: String, to url: URL) {
+        let file = try! FileHandle(forWritingTo: url)
+        try! file.seekToEnd(); try! file.write(contentsOf: Data((line + "\n").utf8)); try! file.close()
+    }
+    let error = "❌ Channel error: socket closed: 1006 PRIVATE_ERROR_DETAIL"
+    let subscribed = "✅ Channel subscribed (recovered after 1 attempt) PRIVATE_RECONNECT_DETAIL"
+    var incident = ChannelIncidentState(now: start)
+    var failures = 0
+    func tick(_ seconds: TimeInterval) {
+        let time = start.addingTimeInterval(seconds)
+        reader.poll(now: time)
+        let decisions = incident.processTimeline(reader.summary.history, now: time, explicitDisconnects: &failures) { "read_only_recheck_scheduled" }
+        for decision in decisions { precondition(audit.append(decision)) }
+        precondition(incident.save(to: incidentURL))
+    }
+
+    append(error, to: stderr)
+    tick(1)
+    precondition(incident.activeCategory == nil && incident.pendingDisruption?.count == 1 && incident.nextRecheck == nil)
+    let beforeReconnect = incident
+    append(subscribed, to: stdout)
+    tick(3)
+    precondition(incident.activeCategory == nil && incident.pendingDisruption == nil && incident.nextRecheck == nil)
+    precondition(audit.readRecent().last?.result == "transient_self_healed" && audit.readRecent().last?.action == "suppressed_transient_disruption")
+    let afterReconnect = reader.summary
+    precondition(afterReconnect.commanderErrors == 1 && afterReconnect.history.last?.source == "commander")
+    precondition(afterReconnect.history.last?.event == TimelineEvent.commanderReconnected && afterReconnect.history.last?.sourceAt == nil)
+    let baseline = TimelineSummary(coverage: "已覆盖当前日志")
+    let healthyTimeline = TimelineSummary(coverage: baseline.coverage, history: afterReconnect.history)
+    let activity = ActivitySummary(state: "空闲", idleProven: true)
+    precondition(IncidentDiagnosis.make(timeline: healthyTimeline, activity: activity, now: start.addingTimeInterval(3),
+                                       confirmedDisruptionThrough: .distantPast).title == IncidentDiagnosis.make(timeline: baseline, activity: activity, now: start).title)
+    precondition(chatMonitorSummary(healthyTimeline).answer == chatMonitorSummary(baseline).answer)
+    tick(20)
+    precondition(incident.activeCategory == nil, "A suppressed drop must stay suppressed after the grace period")
+
+    incident = beforeReconnect
+    precondition(incident.save(to: incidentURL))
+    incident = ChannelIncidentState.load(from: incidentURL, now: start)
+    precondition(incident.pendingDisruption?.firstSeen == start.addingTimeInterval(1))
+    precondition(incident.processTimeline([], now: start.addingTimeInterval(15), explicitDisconnects: &failures) { "unexpected" }.isEmpty)
+    let expiry = incident.processTimeline([], now: start.addingTimeInterval(16), explicitDisconnects: &failures) { "read_only_recheck_scheduled" }
+    precondition(expiry.count == 1 && expiry.first?.result == "channel_disruption_grace_expired")
+    precondition(incident.activeCategory == .channelDisruption && incident.firstSeen == start.addingTimeInterval(1))
+    precondition(incident.pendingDisruption == nil && incident.eventCount == 1 && incident.recheckDue(now: start.addingTimeInterval(16)))
+    precondition(incident.save(to: incidentURL) && ChannelIncidentState.load(from: incidentURL).activeCategory == .channelDisruption)
+    precondition(incident.processTimeline([], now: start.addingTimeInterval(17), explicitDisconnects: &failures) { "unexpected" }.isEmpty)
+
+    incident = ChannelIncidentState(now: start.addingTimeInterval(20))
+    append(error, to: stderr)
+    append("✅ Channel self-healed during backoff — skipping recreate", to: stdout)
+    tick(21)
+    precondition(incident.pendingDisruption == nil && incident.activeCategory == nil && audit.readRecent().last?.result == "transient_self_healed",
+                 "A stderr drop and stdout reconnect seen in one poll must pair in that order")
+    append(error, to: stderr); tick(22)
+    append(error, to: stderr); tick(23)
+    precondition(incident.pendingDisruption?.count == 2 && incident.activeCategory == nil)
+    append(error, to: stderr); tick(24)
+    precondition(incident.activeCategory == .channelDisruption && incident.eventCount == 3 && incident.pendingDisruption == nil)
+    precondition(incident.firstSeen == start.addingTimeInterval(22) && incident.lastSeen == start.addingTimeInterval(24))
+    incident.scheduleAfterCheck(now: start.addingTimeInterval(24))
+    precondition(!incident.recheckDue(now: start.addingTimeInterval(25)))
+    append("✅ Desktop Commander Remote is connected", to: stdout); tick(25)
+    precondition(incident.activeCategory == .channelDisruption && incident.nextRecheck == start.addingTimeInterval(25))
+
+    incident = ChannelIncidentState(now: start.addingTimeInterval(25))
+    append(error, to: stderr); tick(26)
+    append("❌ Channel error: IncreaseConnectionPool: Please increase your connection pool size", to: stderr); tick(27)
+    precondition(incident.activeCategory == .cloudRealtimeCapacity && incident.capacitySuppressionActive(at: start.addingTimeInterval(27)))
+    precondition(incident.pendingDisruption == nil && audit.readRecent().last?.result == "cloud_capacity_alerted_once")
+    append(subscribed, to: stderr); tick(28)
+    let restored = TimelineReader(appRoot: dir, commanderLog: stdout, commanderErrorLog: stderr, journal: timelineURL,
+                                  conversationLabelsURL: dir.appendingPathComponent("missing-labels.json"))
+    precondition(restored.summary.history.filter { $0.event == TimelineEvent.commanderReconnected }.count == 3,
+                 "Sanitized reconnects must reload, and stderr must not emit them")
+    let savedTimeline = String(decoding: try! Data(contentsOf: timelineURL), as: UTF8.self)
+    precondition(!savedTimeline.contains("PRIVATE_RECONNECT_DETAIL") && !savedTimeline.contains("PRIVATE_ERROR_DETAIL"))
 }
 
 private enum GuardBrand {
@@ -5551,34 +5745,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
 
     private func processChannelTimeline(_ timeline: TimelineSummary, now: Date) {
         let cursor = channelIncident.lastProcessedTimelineAt
-        let rows: [(TimelineEvent, Date)] = timeline.history.compactMap { event in
-            guard let date = ISO8601DateFormatter.parse(event.observedAt), date > cursor else { return nil }
-            return (event, date)
-        }.sorted { $0.1 < $1.1 }
-        guard !rows.isEmpty else { return }
-        var latest = cursor
-        var changed = false
-        for (event, date) in rows {
-            latest = max(latest, date)
-            if let category = channelIncidentCategory(for: event) {
-                _ = channelIncident.observe(category, at: date)
-                let signal = category == .cloudRealtimeCapacity ? "cloud_realtime_capacity" : "channel_disruption"
-                auditChannel(kind: "signal", result: signal, action: activeProbeStatus.blockReason == nil ? "read_only_recheck_scheduled" : "observed_without_active_probe", at: date)
-                if channelIncident.consumeCapacityAlert() {
-                    auditChannel(kind: "alert", result: "cloud_capacity_alerted_once", action: "wait_for_cloud_recovery", at: date)
-                }
-                changed = true
-            } else if isCommanderRemoteCallReceipt(event),
-                      channelIncident.activeCategory != nil,
-                      let lastSeen = channelIncident.lastSeen,
-                      date.timeIntervalSince(lastSeen) >= 60 {
-                markChannelIncidentRecovered(at: date, result: "recovered_by_remote_call")
-                changed = true
-            }
+        let decisions = channelIncident.processTimeline(timeline.history, now: now, explicitDisconnects: &watchdog.failures) {
+            self.activeProbeStatus.blockReason == nil ? "read_only_recheck_scheduled" : "observed_without_active_probe"
         }
-        channelIncident.lastProcessedTimelineAt = latest
-        if changed || latest > cursor { saveChannelIncident() }
-        if changed { render() }
+        if !previewMode {
+            for decision in decisions { channelDecisionJournal.append(decision) }
+        }
+        if !decisions.isEmpty || channelIncident.lastProcessedTimelineAt > cursor { saveChannelIncident() }
     }
 
     private var activeProbeStatus: ActiveProbeBudget.Status {
@@ -5714,7 +5887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                                           action: "wait_for_cloud_recovery", at: checkedAt)
                         self.snapshot.channelDetail = "云端容量异常不通过重启本机 Commander 修复；继续退避复查"
                         self.render()
-                    } else {
+                    } else if self.channelIncident.activeCategory != nil {
                         self.considerRecovery()
                     }
                 }
@@ -7185,7 +7358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
                 evidence = "Commander stderr 命中固定脱敏类别 IncreaseConnectionPool；这里只保存类别和时间，不保存原始响应。"
             case .channelDisruption:
                 action = channelIncidentHandling(now: now)
-                evidence = "Commander 日志持续出现通道错误、关闭或订阅超时；Guard 只读复查，并仅在明确设备断链达到阈值且安全条件满足时考虑本机恢复。"
+                evidence = "Commander 通道异常达到告警条件；Guard 只读复查，并仅在明确设备断链达到阈值且安全条件满足时考虑本机恢复。"
             }
             return IncidentDiagnosis(title: category.title,
                                      startedAt: channelIncident.firstSeen,
@@ -7201,7 +7374,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         default: diagnosisChannelState = snapshot.channelState
         }
         let base = IncidentDiagnosis.make(timeline: snapshot.timeline, activity: snapshot.activity,
-                                          service: snapshot.service, channelState: diagnosisChannelState, now: now)
+                                          service: snapshot.service, channelState: diagnosisChannelState, now: now,
+                                          confirmedDisruptionThrough: channelIncident.lastSeen ?? .distantPast)
         if channelIncident.recoveredAt != nil,
            displayedChannelState == "通道正常",
            base.title.contains("Commander 连接近期出现异常") {
@@ -8475,7 +8649,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSp
         verify(panelPageTitle?.stringValue == "操作记录" && !viewContainsView(scroll.documentView!, target: panelHeroes!), "Records page must keep its title without repeated evidence rows")
         let unavailableSample: [String: Any] = ["jsonrpc": "2.0", "id": "ui-unavailable", "result": ["isError": true, "content": [["type": "text", "text": "Tool ping not found"]]]]
         MCPChannelProbe.recordUnsupportedResult(MCPChannelProbe.classify(try! JSONSerialization.data(withJSONObject: unavailableSample), id: "ui-unavailable", deviceID: "00000000-0000-4000-8000-000000000001"))
-        _ = channelIncident.observe(.channelDisruption, at: Date())
+        let previewDropAt = Date()
+        _ = channelIncident.observe(.channelDisruption, at: previewDropAt)
+        render()
+        verify(item.button?.title.contains("通道故障") == false, "A pending drop must keep the channel incident warning off")
+        processChannelTimeline(TimelineSummary(), now: previewDropAt.addingTimeInterval(15))
+        render()
+        verify(item.button?.title.contains("通道故障") == true, "A timer tick without new events must show the promoted incident")
         verify(channelIncidentHandling().contains("云端主动探测已关闭"), "A preview with probing OFF must explain the permission block")
         showPanel(page: 3); renderPanel()
         verify(panelProbeBudget?.stringValue.contains(ChannelProbeMethod.fallbackDetail) == true &&
