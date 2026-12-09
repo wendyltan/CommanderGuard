@@ -115,6 +115,8 @@ Open `build/CommanderGuard.app` in Finder after the build completes. Click its m
 
 By default, Guard observes local logs, real calls, and device registration without sending MCP tool probes. To test device responsiveness, open Settings, enable active probes, and click “手动 ping（1次）” (one manual ping). In fallback mode the button reads “手动 只读 list_sessions（1次）” (one manual read-only session list). Each click submits at most one check under the same switch and shared interval.
 
+If the cloud returns `Error: Tool ping not found` or `MCP error -32602: Tool ping not found`, Guard switches to read-only `list_sessions` for the rest of the run. Automatic fallback is event-driven and follows the active-probe switch and shared interval.
+
 Choose **5, 10, 15, or 30 minutes, or 1, 2, 3, or 6 hours** under “探测频率” (probe interval; default is 1 hour — use 15 minutes for regular active checks, 1 hour for light ongoing observation, and 5 minutes for temporary diagnosis). Automatic, manual, command-line, and post-recovery probes all share the selected minimum interval since the last submitted request.
 
 <details>
@@ -196,6 +198,7 @@ This shows Desktop Commander cloud tool calls usage, separate from your ChatGPT 
 
 - An online console entry generally reflects registration or a heartbeat; inspect local errors and recent real calls first. If needed, enable active probes and use the one-time manual check within the selected interval. The device answers `ping` directly. Read-only `list_sessions` uses the local tool path.
 - Tool execution uses either explicit local execution successes or verified remote-tool receipts from structured history; evidence older than 120 seconds is marked stale. Automatic `list_sessions` is reserved for event-driven channel confirmation. For a deliberate tool-execution check, use `--probe-tool` below (obeys the same switch and interval, may consume quota, discards the response body, and does not itself trigger a restart).
+- Ordinary channel drops, including WebSocket `1006`, have a 15-second grace window. If Guard observes a reconnect during that window with fewer than three drops, it records the self-heal. The third drop or 15 seconds without a reconnect raises a channel incident. Once an incident is active, a reconnect brings forward the read-only recheck, and recovery still requires verification. Cloud connection-pool capacity errors appear immediately.
 
 ### Guard cannot safely confirm that the device is idle
 
